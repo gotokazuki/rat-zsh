@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -22,6 +22,60 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Extract the expected SHA-256 hex digest for `asset_name` from `SHA256SUMS.txt` content.
+///
+/// Supports standard `sha256sum` / `shasum -a 256` output lines (`<hash>  <filename>`
+/// and binary mode `<hash> *<filename>`).
+///
+/// # Errors
+/// - Returns an error if no matching entry is found or if the hash is not valid 64-char hex.
+pub fn find_expected_sha256(checksums_content: &str, asset_name: &str) -> Result<String> {
+    for line in checksums_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let filename = rest.trim_start();
+        let filename = filename.strip_prefix('*').unwrap_or(filename);
+        let filename = filename.strip_prefix("./").unwrap_or(filename);
+        if filename == asset_name {
+            if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!(
+                    "invalid SHA-256 digest for {} in SHA256SUMS.txt",
+                    asset_name
+                );
+            }
+            return Ok(hash.to_ascii_lowercase());
+        }
+    }
+
+    bail!("checksum for {} not found in SHA256SUMS.txt", asset_name)
+}
+
+/// Verify that the file at `path` matches the expected SHA-256 hex digest.
+///
+/// # Errors
+/// - Returns an error if computing the digest fails or if the digests do not match.
+pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("invalid expected SHA-256 digest: {:?}", expected_hex);
+    }
+    let actual = sha256_file(path)?;
+    if actual != expected {
+        bail!(
+            "SHA-256 checksum mismatch for {}: expected {}, got {}",
+            path.display(),
+            expected,
+            actual
+        );
+    }
+    Ok(())
 }
 
 /// Mark a file as executable on Unix-like systems.
@@ -142,5 +196,44 @@ mod tests {
             msg.contains("archive does not contain rz binary"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn find_expected_sha256_parses_standard_and_binary_formats() {
+        let hash_a = "a".repeat(64);
+        let hash_b = "B".repeat(64);
+        let content = format!(
+            "# comment\n\n{hash_a}  rz-v1.0.0-linux-x86_64.tar.gz\n{hash_b} *./rz-v1.0.0-macos-aarch64.tar.gz\n"
+        );
+
+        assert_eq!(
+            find_expected_sha256(&content, "rz-v1.0.0-linux-x86_64.tar.gz").unwrap(),
+            hash_a
+        );
+        assert_eq!(
+            find_expected_sha256(&content, "rz-v1.0.0-macos-aarch64.tar.gz").unwrap(),
+            "b".repeat(64)
+        );
+        assert!(find_expected_sha256(&content, "rz-v1.0.0-missing.tar.gz").is_err());
+    }
+
+    #[test]
+    fn find_expected_sha256_rejects_malformed_digest() {
+        let content = "not-a-valid-hash  rz-v1.0.0-linux-x86_64.tar.gz\n";
+        assert!(find_expected_sha256(content, "rz-v1.0.0-linux-x86_64.tar.gz").is_err());
+    }
+
+    #[test]
+    fn verify_sha256_checks_match_and_mismatch() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(b"hello\n").unwrap();
+
+        let expected = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+        assert!(verify_sha256(f.path(), expected).is_ok());
+        assert!(verify_sha256(f.path(), &expected.to_uppercase()).is_ok());
+
+        let wrong = "0".repeat(64);
+        let err = verify_sha256(f.path(), &wrong).unwrap_err();
+        assert!(format!("{err:#}").contains("checksum mismatch"));
     }
 }

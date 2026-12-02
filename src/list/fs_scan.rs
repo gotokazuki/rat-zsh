@@ -1,3 +1,4 @@
+use crate::settings::is_safe_relative_path;
 use anyhow::Result;
 use std::ffi::OsStr;
 use std::fs;
@@ -52,9 +53,8 @@ pub fn extract_slug_from(path: &Path) -> Option<String> {
 ///
 /// - The function first resolves the **plugin root directory** by finding a symlink or folder
 ///   under `plugins_dir` that points to the repository corresponding to the given `slug`.
-/// - Each entry in `cfg_dirs` is interpreted as:
-///   - An **absolute path** (if it starts with `/`), used as-is.
-///   - A **relative path**, resolved against the plugin root.
+/// - Each entry in `cfg_dirs` must be a relative path resolved against the plugin root;
+///   absolute paths or paths escaping the plugin root (e.g. via `..` or symlinks) are ignored.
 /// - Only existing directories are included in the final output; non-existent entries are ignored.
 /// - Paths are canonicalized (via `std::fs::canonicalize`) when possible.
 /// - The returned paths are **relative to the plugin root** for readability, e.g.:
@@ -118,21 +118,23 @@ pub fn fpath_dirs_from_config(
         Some(r) => r,
         None => return Ok(vec![]),
     };
+    let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
 
     let mut out = Vec::new();
     for d in cfg_dirs {
-        let cand = {
-            let pd = Path::new(d);
-            if pd.is_absolute() {
-                pd.to_path_buf()
-            } else {
-                root.join(pd)
-            }
-        };
+        if !is_safe_relative_path(d, true) {
+            continue;
+        }
+        let cand = root.join(d);
         if cand.is_dir() {
-            let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
+            let Ok(canon) = std::fs::canonicalize(&cand) else {
+                continue;
+            };
+            if !canon.starts_with(&canon_root) {
+                continue;
+            }
             let display = canon
-                .strip_prefix(&root)
+                .strip_prefix(&canon_root)
                 .unwrap_or(&canon)
                 .to_string_lossy()
                 .into_owned();
@@ -393,6 +395,35 @@ mod tests {
         ];
 
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn fpath_from_config_ignores_absolute_and_escaping_paths() {
+        use std::os::unix::fs as unix_fs;
+
+        let td = tempfile::tempdir().unwrap();
+        let plugins = td.path().join("plugins");
+        let repos = td.path().join("repos");
+        let outside = td.path().join("outside");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let slug = "owner__repo";
+        let repo_root = repos.join(slug);
+        let safe_dir = repo_root.join("src");
+        fs::create_dir_all(&safe_dir).unwrap();
+        unix_fs::symlink(&outside, repo_root.join("escape-link")).unwrap();
+        unix_fs::symlink(&repo_root, plugins.join("link-to-repo")).unwrap();
+
+        let cfg_dirs = vec![
+            "src".to_string(),
+            outside.to_string_lossy().into_owned(),
+            "../../outside".to_string(),
+            "escape-link".to_string(),
+        ];
+
+        let got = fpath_dirs_from_config(&plugins, slug, &cfg_dirs).unwrap();
+        assert_eq!(got, vec!["src".to_string()]);
     }
 
     #[test]

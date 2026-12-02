@@ -1,4 +1,5 @@
-use anyhow::{Result, anyhow};
+use crate::settings::is_safe_relative_path;
+use anyhow::{Result, anyhow, bail};
 use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ pub fn symlink(src: &Path, dst: &Path) -> Result<()> {
 /// Resolve the actual plugin source file within a repository.
 ///
 /// Search order:
-/// 1. If `hint` is provided and points to an existing file, use it.
+/// 1. If `hint` is provided, ensure it stays within `repo_dir` and points to an existing file.
 /// 2. Otherwise, try to find a file matching one of these patterns:
 ///    - `*.plugin.zsh`
 ///    - `*.zsh`
@@ -23,11 +24,19 @@ pub fn symlink(src: &Path, dst: &Path) -> Result<()> {
 ///
 /// Returns:
 /// - The first file that matches.
-/// - Error if no valid file is found.
+/// - Error if `hint` escapes `repo_dir` or no valid file is found.
 pub fn resolve_source_file(repo_dir: &Path, hint: Option<&str>) -> Result<PathBuf> {
     if let Some(rel) = hint {
+        if !is_safe_relative_path(rel, false) {
+            bail!("unsafe plugin file path: {:?}", rel);
+        }
         let p = repo_dir.join(rel);
         if p.is_file() {
+            let canon_repo = fs::canonicalize(repo_dir)?;
+            let canon_file = fs::canonicalize(&p)?;
+            if !canon_file.starts_with(&canon_repo) {
+                bail!("plugin file escapes repository root: {:?}", rel);
+            }
             return Ok(p);
         }
     }
@@ -135,6 +144,24 @@ mod tests {
         let err = resolve_source_file(repo, None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("no plugin file matched"));
+    }
+
+    #[test]
+    fn resolve_rejects_path_traversal_and_escaping_symlink_hints() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("secret.zsh");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(&outside, "# secret").unwrap();
+
+        assert!(resolve_source_file(&repo, Some("../secret.zsh")).is_err());
+        assert!(resolve_source_file(&repo, Some(outside.to_str().unwrap())).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("escape.zsh")).unwrap();
+            assert!(resolve_source_file(&repo, Some("escape.zsh")).is_err());
+        }
     }
 
     #[test]

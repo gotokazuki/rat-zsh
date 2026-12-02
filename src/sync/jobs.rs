@@ -1,6 +1,8 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::process::Command;
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
 use crate::settings::Config;
@@ -21,13 +23,51 @@ pub struct SyncJob {
     pub rev: Option<String>,
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn command_exists_in_path(cmd: &str, path_env: Option<&OsStr>) -> bool {
+    if cmd.is_empty() || cmd.contains('\0') {
+        return false;
+    }
+
+    if cmd.contains('/') || cmd.contains(std::path::MAIN_SEPARATOR) {
+        return is_executable_file(Path::new(cmd));
+    }
+
+    let Some(path_env) = path_env else {
+        return false;
+    };
+
+    for dir in env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if is_executable_file(&dir.join(cmd)) {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn command_exists(cmd: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {}", cmd))
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    command_exists_in_path(cmd, env::var_os("PATH").as_deref())
 }
 
 /// Build synchronization jobs from the parsed configuration.
@@ -242,5 +282,75 @@ mod tests {
         assert_eq!(jobs[0].url, "https://github.com/owner/repo.git");
         assert_eq!(jobs[0].repo_dir, p.repos.join("owner__repo"));
         assert_eq!(jobs[0].link_path, p.plugins.join("owner__repo"));
+    }
+
+    #[test]
+    fn command_exists_in_path_checks_executable_files_safely() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempdir().unwrap();
+        let bin1 = tmp.path().join("bin1");
+        let bin2 = tmp.path().join("bin2");
+        fs::create_dir_all(&bin1).unwrap();
+        fs::create_dir_all(&bin2).unwrap();
+
+        let exec_file = bin2.join("mytool");
+        fs::write(&exec_file, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec_file = bin1.join("notexec");
+        fs::write(&non_exec_file, "plain text").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&non_exec_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let subdir = bin1.join("somedir");
+        fs::create_dir_all(&subdir).unwrap();
+
+        #[cfg(unix)]
+        {
+            symlink(&exec_file, bin1.join("mytool-link")).unwrap();
+        }
+
+        let path_env = env::join_paths([&bin1, &bin2]).unwrap();
+
+        assert!(command_exists_in_path("mytool", Some(path_env.as_os_str())));
+        #[cfg(unix)]
+        {
+            assert!(command_exists_in_path(
+                "mytool-link",
+                Some(path_env.as_os_str())
+            ));
+            assert!(!command_exists_in_path(
+                "notexec",
+                Some(path_env.as_os_str())
+            ));
+        }
+        assert!(!command_exists_in_path(
+            "somedir",
+            Some(path_env.as_os_str())
+        ));
+        assert!(!command_exists_in_path(
+            "missing",
+            Some(path_env.as_os_str())
+        ));
+        assert!(!command_exists_in_path("", Some(path_env.as_os_str())));
+        assert!(!command_exists_in_path("mytool", None));
+
+        // Explicit path check
+        assert!(command_exists_in_path(
+            exec_file.to_str().unwrap(),
+            Some(OsStr::new(""))
+        ));
+
+        // Command injection payload must never execute shell commands
+        let marker = tmp.path().join("pwned");
+        let payload = format!("mytool; touch {}", marker.display());
+        assert!(!command_exists_in_path(
+            &payload,
+            Some(path_env.as_os_str())
+        ));
+        assert!(!marker.exists());
     }
 }

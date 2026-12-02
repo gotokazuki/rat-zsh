@@ -1,14 +1,58 @@
 use anyhow::Result;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::paths::paths;
-use crate::settings::load_config;
+use crate::settings::{is_safe_relative_path, load_config};
 
-/// Escape a path for safe inclusion in a Zsh double-quoted string.
+/// Quote a path safely as a Zsh single-quoted string.
+///
+/// Single quotes prevent variable expansion (`$...`), command substitution
+/// (`` `...` ``, `$(...)`), globbing, and backslash interpretation.
+/// Embedded single quotes are escaped as `'\''`, which works regardless of
+/// the `RC_QUOTES` option.
 fn zsh_quote_path(p: &str) -> String {
-    // Escape backslashes and double-quotes for zsh double-quoted context.
-    p.replace('\\', "\\\\").replace('"', "\\\"")
+    format!("'{}'", p.replace('\'', "'\\''"))
+}
+
+fn build_fpath_snippet(fpath_dirs: &[String]) -> String {
+    if fpath_dirs.is_empty() {
+        // No fpath entries — emit only a comment (harmless)
+        String::from("  # no fpath entries from config.toml\n")
+    } else {
+        let quoted: Vec<String> = fpath_dirs.iter().map(|s| zsh_quote_path(s)).collect();
+        format!(
+            "  # fpath entries from config.toml\n  fpath=({} $fpath)\n",
+            quoted.join(" ")
+        )
+    }
+}
+
+/// Resolve configured `fpath_dirs` safely within a plugin repository root.
+///
+/// Absolute paths, `..` traversal, and symlinks resolving outside `root` are ignored.
+fn resolve_plugin_fpath_dirs(root: &Path, configured: &[String]) -> Vec<String> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for d in configured {
+        if !is_safe_relative_path(d, true) {
+            continue;
+        }
+        let cand = root.join(d);
+        if cand.is_dir()
+            && let Ok(canon) = std::fs::canonicalize(&cand)
+            && canon.starts_with(&canon_root)
+        {
+            out.push(canon.to_string_lossy().into_owned());
+        }
+    }
+    out
 }
 
 pub fn cmd_init() -> Result<()> {
@@ -26,28 +70,7 @@ pub fn cmd_init() -> Result<()> {
         // slug = owner/repo -> owner__repo
         let slug = pl.repo.replace('/', "__");
         let root = p.repos.join(&slug);
-
-        // If plugin root is missing, skip (user may not have synced yet)
-        if !root.is_dir() {
-            continue;
-        }
-
-        for d in &pl.fpath_dirs {
-            let cand: PathBuf = {
-                let pd = Path::new(d);
-                if pd.is_absolute() {
-                    pd.to_path_buf()
-                } else {
-                    root.join(pd)
-                }
-            };
-            if cand.is_dir() {
-                // Prefer canonical path; fall back to raw if canonicalize fails.
-                let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
-                let s = canon.to_string_lossy().to_string();
-                fpath_dirs.push(s);
-            }
-        }
+        fpath_dirs.extend(resolve_plugin_fpath_dirs(&root, &pl.fpath_dirs));
     }
 
     // Sort + dedup to stabilize output
@@ -55,19 +78,7 @@ pub fn cmd_init() -> Result<()> {
     fpath_dirs.dedup();
 
     // Build Zsh snippet that prepends fpath entries (if any)
-    let fpath_snippet = if fpath_dirs.is_empty() {
-        // No fpath entries — emit only a comment (harmless)
-        String::from("  # no fpath entries from config.toml\n")
-    } else {
-        let quoted: Vec<String> = fpath_dirs
-            .iter()
-            .map(|s| format!("\"{}\"", zsh_quote_path(s)))
-            .collect();
-        format!(
-            "  # fpath entries from config.toml\n  fpath=({} $fpath)\n",
-            quoted.join(" ")
-        )
-    };
+    let fpath_snippet = build_fpath_snippet(&fpath_dirs);
 
     // Render final init.zsh (template with {fpath_snippet} placeholder)
     let script = INIT_ZSH_TEMPLATE.replace("{fpath_snippet}", &fpath_snippet);
@@ -179,3 +190,59 @@ if [[ -z "${_RZ_INIT:-}" ]]; then
   done
 fi
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn zsh_quote_path_uses_single_quotes_and_escapes_embedded_quotes() {
+        assert_eq!(zsh_quote_path("/Users/foo/bar"), "'/Users/foo/bar'");
+        assert_eq!(
+            zsh_quote_path("/Users/o'reilly/zsh"),
+            "'/Users/o'\\''reilly/zsh'"
+        );
+        assert_eq!(
+            zsh_quote_path("/tmp/$(touch /tmp/pwn)/$HOME/`id`/a\"b\\c"),
+            "'/tmp/$(touch /tmp/pwn)/$HOME/`id`/a\"b\\c'"
+        );
+    }
+
+    #[test]
+    fn build_fpath_snippet_formats_empty_and_non_empty_entries() {
+        assert!(build_fpath_snippet(&[]).contains("no fpath entries"));
+
+        let snippet = build_fpath_snippet(&["/a/b".to_string(), "/c/d'e/$HOME".to_string()]);
+        assert!(snippet.contains("fpath=('/a/b' '/c/d'\\''e/$HOME' $fpath)"));
+    }
+
+    #[test]
+    fn resolve_plugin_fpath_dirs_allows_safe_relative_and_blocks_escape() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+
+        let configured = vec![
+            "src".to_string(),
+            outside.to_string_lossy().into_owned(),
+            "../outside".to_string(),
+            "escape".to_string(),
+            "missing".to_string(),
+        ];
+
+        let got = resolve_plugin_fpath_dirs(&root, &configured);
+        let expected = fs::canonicalize(&src)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(got, vec![expected]);
+    }
+}

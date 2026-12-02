@@ -40,21 +40,71 @@ REPO="rat-zsh"
 _rz_info "resolving latest release for ${OWNER}/${REPO} (${OS}/${ARCH})"
 API="https://api.github.com/repos/${OWNER}/${REPO}/releases/latest"
 
-ASSET_URL="$(
-  curl -fsSL "$API" \
+RELEASE_JSON="$(curl -fsSL "$API")"
+DOWNLOAD_URLS="$(
+  print -r -- "$RELEASE_JSON" \
     | grep -oE '"browser_download_url": *"[^"]+"' \
     | sed -E 's/"browser_download_url": *"([^"]+)"/\1/' \
-    | grep "rz-v.*-${OS}-${ARCH}\.tar\.gz$" \
-    | head -n1
+    || true
+)"
+
+ASSET_URL="$(
+  print -r -- "$DOWNLOAD_URLS" \
+    | grep -E "/rz-v[^/]*-${OS}-${ARCH}\.tar\.gz$" \
+    | head -n1 \
+    || true
 )"
 
 [[ -z "${ASSET_URL:-}" ]] && _rz_error "could not find a matching asset (OS=${OS} ARCH=${ARCH})."
 
+CHECKSUMS_URL="$(
+  print -r -- "$DOWNLOAD_URLS" \
+    | grep -E '/SHA256SUMS\.txt$' \
+    | head -n1 \
+    || true
+)"
+
+[[ -z "${CHECKSUMS_URL:-}" ]] && _rz_error "could not find SHA256SUMS.txt in latest release."
+
 _rz_info "downloading: $ASSET_URL"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
-TAR="$TMPDIR/rz.tar.gz"
+ASSET_NAME="${ASSET_URL##*/}"
+TAR="$TMPDIR/$ASSET_NAME"
+CHECKSUMS="$TMPDIR/SHA256SUMS.txt"
 curl -fsSL "$ASSET_URL" -o "$TAR"
+curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS"
+
+_rz_info "verifying checksum"
+EXPECTED_SHA256="$(
+  awk -v target="$ASSET_NAME" '
+    NF >= 2 {
+      file = $2
+      sub(/^\*/, "", file)
+      sub(/^\.\//, "", file)
+      if (file == target) {
+        print tolower($1)
+        exit
+      }
+    }
+  ' "$CHECKSUMS"
+)"
+
+if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+  _rz_error "could not find valid SHA-256 checksum for ${ASSET_NAME} in SHA256SUMS.txt"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA256="$(sha256sum "$TAR" | awk '{print tolower($1)}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA256="$(shasum -a 256 "$TAR" | awk '{print tolower($1)}')"
+else
+  _rz_error "neither sha256sum nor shasum is available to verify download integrity"
+fi
+
+if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+  _rz_error "checksum mismatch for ${ASSET_NAME}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
+fi
 
 _rz_info "extracting"
 tar -C "$TMPDIR" -xzf "$TAR"
