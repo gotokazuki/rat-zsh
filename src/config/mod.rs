@@ -125,6 +125,12 @@ fn build_editor_command(editor_cmd: &str, config_path: &Path) -> Result<(String,
 pub fn cmd_config() -> Result<()> {
     let p = paths()?;
     let config_path = p.config;
+    if config_path.is_dir() {
+        bail!(
+            "config path is a directory, expected a config file (check RZ_CONFIG): {}",
+            config_path.display()
+        );
+    }
 
     // Determine editor:
     // 1. VISUAL env var

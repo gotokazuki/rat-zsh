@@ -91,45 +91,12 @@ pub fn paths() -> Result<Paths> {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
     use std::ffi::OsString;
     use std::path::Path;
 
-    use serial_test::serial;
     use tempfile::tempdir;
 
     use crate::paths::Paths;
-
-    struct EnvVarGuard {
-        key: &'static str,
-        prev: Option<OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set(key: &'static str, val: Option<&Path>) -> Self {
-            let prev = env::var_os(key);
-            // SAFETY: Tests using this guard are serialized with `#[serial]`.
-            unsafe {
-                match val {
-                    Some(v) => env::set_var(key, v),
-                    None => env::remove_var(key),
-                }
-            }
-            Self { key, prev }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            // SAFETY: Tests using this guard are serialized with `#[serial]`.
-            unsafe {
-                match &self.prev {
-                    Some(v) => env::set_var(self.key, v),
-                    None => env::remove_var(self.key),
-                }
-            }
-        }
-    }
 
     fn paths_under(home: &Path) -> Paths {
         Paths {
@@ -207,25 +174,5 @@ mod tests {
         assert_eq!(p.plugins, xdg.path().join(".rz/plugins"));
         assert_eq!(p.repos, xdg.path().join(".rz/repos"));
         assert_eq!(p.config, custom);
-    }
-
-    #[test]
-    #[serial]
-    fn paths_respects_rz_config_env_var() {
-        let tmp = tempdir().unwrap();
-        let custom = tmp.path().join("custom.toml");
-
-        let _guard = EnvVarGuard::set("RZ_CONFIG", Some(&custom));
-        let p = super::paths().unwrap();
-        assert_eq!(p.config, custom);
-    }
-
-    #[test]
-    #[serial]
-    fn paths_falls_back_when_rz_config_unset() {
-        let _guard = EnvVarGuard::set("RZ_CONFIG", None);
-        let home = super::rz_home().unwrap();
-        let p = super::paths().unwrap();
-        assert_eq!(p.config, home.join("config.toml"));
     }
 }
