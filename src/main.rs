@@ -3,7 +3,7 @@
 //! **rz** is a minimal Zsh plugin manager.
 //!
 //! Features:
-//! - Manage plugins defined in `$(rz home)/.rz/config.toml`
+//! - Manage plugins defined in `config.toml` (default: `$(rz home)/config.toml`, overridable via `RZ_CONFIG`)
 //! - `rz init` prints initialization code for `.zshrc`
 //! - `rz sync` clones or updates configured plugins
 //! - `rz upgrade` updates rz itself to the latest release

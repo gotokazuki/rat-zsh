@@ -58,6 +58,17 @@ eval "$("${XDG_CONFIG_HOME:-$HOME}"/.rz/bin/rz init)"
 Write your plugin configuration in `$(rz home)/config.toml`.  
 A sample file will be created on the first install.
 
+To keep the config file in another location (such as a dotfiles repository),
+set the `RZ_CONFIG` environment variable before `rz init` in your `.zshrc`:
+
+```zsh
+export RZ_CONFIG="$HOME/dotfiles/rz/config.toml"
+eval "$("${XDG_CONFIG_HOME:-$HOME}"/.rz/bin/rz init)"
+```
+
+All `rz` commands (`init`, `sync`, `list`, `config`) and `install.zsh` respect `RZ_CONFIG`
+and fall back to `$(rz home)/config.toml` when unset.
+
 ```toml
 [[plugins]]
 source = "github"
