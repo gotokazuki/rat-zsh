@@ -40,40 +40,88 @@ REPO="rat-zsh"
 _rz_info "resolving latest release for ${OWNER}/${REPO} (${OS}/${ARCH})"
 API="https://api.github.com/repos/${OWNER}/${REPO}/releases/latest"
 
-RELEASE_JSON="$(curl -fsSL "$API")"
-DOWNLOAD_URLS="$(
-  print -r -- "$RELEASE_JSON" \
-    | grep -oE '"browser_download_url": *"[^"]+"' \
-    | sed -E 's/"browser_download_url": *"([^"]+)"/\1/' \
-    || true
-)"
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
 
-ASSET_URL="$(
-  print -r -- "$DOWNLOAD_URLS" \
-    | grep -E "/rz-v[^/]*-${OS}-${ARCH}\.tar\.gz$" \
-    | head -n1 \
-    || true
-)"
+typeset -a _curl_api_args
+_curl_api_args=(
+  -sSL
+  --connect-timeout 10
+  --max-time 30
+  -H "Accept: application/vnd.github+json"
+  -H "User-Agent: gotokazuki-rz-installer"
+)
+if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+  _curl_api_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+fi
+
+API_BODY="$TMPDIR/release.json"
+API_HEADERS="$TMPDIR/release.headers"
+HTTP_CODE="$(curl "${_curl_api_args[@]}" -D "$API_HEADERS" -o "$API_BODY" -w '%{http_code}' "$API" || true)"
+
+ASSET_URL=""
+CHECKSUMS_URL=""
+
+if [[ "$HTTP_CODE" == "200" ]]; then
+  DOWNLOAD_URLS="$(
+    grep -oE '"browser_download_url": *"[^"]+"' "$API_BODY" \
+      | sed -E 's/"browser_download_url": *"([^"]+)"/\1/' \
+      || true
+  )"
+
+  ASSET_URL="$(
+    print -r -- "$DOWNLOAD_URLS" \
+      | grep -E "/rz-v[^/]*-${OS}-${ARCH}\.tar\.gz$" \
+      | head -n1 \
+      || true
+  )"
+
+  CHECKSUMS_URL="$(
+    print -r -- "$DOWNLOAD_URLS" \
+      | grep -E '/SHA256SUMS\.txt$' \
+      | head -n1 \
+      || true
+  )"
+elif [[ "$HTTP_CODE" == "403" || "$HTTP_CODE" == "429" ]]; then
+  IS_RATE_LIMIT=0
+  if tr -d '\r' < "$API_HEADERS" | grep -iqE '^x-ratelimit-remaining:[[:space:]]*0[[:space:]]*$' \
+    || tr -d '\r' < "$API_HEADERS" | grep -iqE '^retry-after:' \
+    || grep -iq 'rate limit' "$API_BODY" 2>/dev/null; then
+    IS_RATE_LIMIT=1
+  fi
+
+  if (( IS_RATE_LIMIT )); then
+    _rz_info "GitHub API rate limit exceeded (HTTP ${HTTP_CODE}); falling back to release redirect..."
+    LATEST_WEB="https://github.com/${OWNER}/${REPO}/releases/latest"
+    EFFECTIVE_URL="$(
+      curl -fsSL --connect-timeout 10 --max-time 30 -I -o /dev/null -w '%{url_effective}' "$LATEST_WEB" 2>/dev/null \
+        || true
+    )"
+    TAG="${EFFECTIVE_URL##*/releases/tag/}"
+    TAG="${TAG%%\?*}"
+    TAG="${TAG%%#*}"
+    if [[ -n "$TAG" && "$TAG" != "$EFFECTIVE_URL" && "$TAG" != */* ]]; then
+      ASSET_URL="https://github.com/${OWNER}/${REPO}/releases/download/${TAG}/rz-${TAG}-${OS}-${ARCH}.tar.gz"
+      CHECKSUMS_URL="https://github.com/${OWNER}/${REPO}/releases/download/${TAG}/SHA256SUMS.txt"
+    else
+      _rz_error "GitHub API rate limit exceeded (HTTP ${HTTP_CODE}) and release redirect fallback failed. Wait a few minutes or set GITHUB_TOKEN and retry."
+    fi
+  else
+    _rz_error "GitHub API request failed with HTTP ${HTTP_CODE}."
+  fi
+else
+  _rz_error "failed to query GitHub API (HTTP ${HTTP_CODE:-000}). Check your network connection and retry."
+fi
 
 [[ -z "${ASSET_URL:-}" ]] && _rz_error "could not find a matching asset (OS=${OS} ARCH=${ARCH})."
-
-CHECKSUMS_URL="$(
-  print -r -- "$DOWNLOAD_URLS" \
-    | grep -E '/SHA256SUMS\.txt$' \
-    | head -n1 \
-    || true
-)"
-
 [[ -z "${CHECKSUMS_URL:-}" ]] && _rz_error "could not find SHA256SUMS.txt in latest release."
 
 _rz_info "downloading: $ASSET_URL"
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
 ASSET_NAME="${ASSET_URL##*/}"
 TAR="$TMPDIR/$ASSET_NAME"
 CHECKSUMS="$TMPDIR/SHA256SUMS.txt"
-curl -fsSL "$ASSET_URL" -o "$TAR"
-curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS"
+curl -fsSL --connect-timeout 10 --max-time 120 "$ASSET_URL" -o "$TAR"
+curl -fsSL --connect-timeout 10 --max-time 30 "$CHECKSUMS_URL" -o "$CHECKSUMS"
 
 _rz_info "verifying checksum"
 EXPECTED_SHA256="$(
