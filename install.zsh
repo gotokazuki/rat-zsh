@@ -26,11 +26,25 @@ _rz_error() {
   exit 1
 }
 
+_rz_resolve_config_path() {
+  local raw="${1:-}"
+  local default_path="$2"
+  local trimmed="${raw//[[:space:]]/}"
+  if [[ -z "$trimmed" ]]; then
+    print -r -- "$default_path"
+    return 0
+  fi
+  if [[ -d "$raw" || "$raw" == */ ]]; then
+    _rz_error "RZ_CONFIG must be a file path, not a directory: $raw"
+  fi
+  print -r -- "$raw"
+}
+
 RZ_HOME="${XDG_CONFIG_HOME:-$HOME}/.rz"
 BIN_DIR="$RZ_HOME/bin"
 PLUGINS_DIR="$RZ_HOME/plugins"
 REPOS_DIR="$RZ_HOME/repos"
-CONFIG="${RZ_CONFIG:-$RZ_HOME/config.toml}"
+CONFIG="$(_rz_resolve_config_path "${RZ_CONFIG:-}" "$RZ_HOME/config.toml")"
 
 mkdir -p "$BIN_DIR" "$PLUGINS_DIR" "$REPOS_DIR"
 

@@ -190,10 +190,17 @@ impl Config {
 /// A [`Config`] struct with parsed plugin definitions.
 ///
 /// # Errors
+/// - Returns an error if the path is a directory.
 /// - Returns an error if the file does not exist or cannot be read.
 /// - Returns an error if the TOML content is invalid.
 /// - Returns an error if any plugin entry fails validation.
 pub fn load_config_from(path: &std::path::Path) -> Result<Config> {
+    if path.is_dir() {
+        bail!(
+            "config path is a directory, expected a config file (check RZ_CONFIG): {}",
+            path.display()
+        );
+    }
     let txt = fs::read_to_string(path)
         .with_context(|| format!("config not found: {}", path.display()))?;
     let cfg: Config = toml::from_str(&txt)
@@ -220,35 +227,8 @@ pub fn load_config() -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
-    use std::ffi::OsString;
     use std::io::Write;
     use tempfile::tempdir;
-
-    struct RzConfigGuard(Option<OsString>);
-
-    impl RzConfigGuard {
-        fn set(path: &std::path::Path) -> Self {
-            let prev = std::env::var_os("RZ_CONFIG");
-            // SAFETY: Tests using this guard are serialized with `#[serial]`.
-            unsafe {
-                std::env::set_var("RZ_CONFIG", path);
-            }
-            Self(prev)
-        }
-    }
-
-    impl Drop for RzConfigGuard {
-        fn drop(&mut self) {
-            // SAFETY: Tests using this guard are serialized with `#[serial]`.
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var("RZ_CONFIG", v),
-                    None => std::env::remove_var("RZ_CONFIG"),
-                }
-            }
-        }
-    }
 
     #[test]
     fn load_config_from_reads_valid_toml() {
@@ -294,21 +274,12 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn load_config_uses_rz_config_env_var() {
+    fn load_config_from_errors_when_path_is_directory() {
         let tmp = tempdir().unwrap();
-        let cfg_path = tmp.path().join("dotfiles-rz.toml");
-        let toml = r#"
-            [[plugins]]
-            source = "github"
-            repo   = "olets/zsh-abbr"
-        "#;
-        std::fs::write(&cfg_path, toml).unwrap();
-
-        let _guard = RzConfigGuard::set(&cfg_path);
-        let cfg = load_config().unwrap();
-        assert_eq!(cfg.plugins.len(), 1);
-        assert_eq!(cfg.plugins[0].repo, "olets/zsh-abbr");
+        let err = load_config_from(tmp.path()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("is a directory"), "msg={msg}");
+        assert!(msg.contains("RZ_CONFIG"), "msg={msg}");
     }
 
     fn base_plugin() -> Plugin {

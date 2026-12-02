@@ -8,6 +8,7 @@ _rz() {
 
   subcmds=(
     'init:Print init snippet for .zshrc'
+    'config:Open the configuration file'
     'sync:Clone/update plugins as defined in config.toml'
     'upgrade:Upgrade rz to the latest release'
     'list:Show plugins in effective load order'
@@ -34,6 +35,9 @@ _rz() {
         init)
           _message 'no more arguments'
           ;;
+        config)
+          _message 'no more arguments'
+          ;;
         sync)
           _message 'no more arguments'
           ;;
@@ -41,7 +45,9 @@ _rz() {
           _message 'no more arguments'
           ;;
         list)
-          _message 'no more arguments'
+          _arguments \
+            '(-u --check-update)'{-u,--check-update}'[Check upstream git update status]' \
+            '(-h --help)'{-h,--help}'[Show help]'
           ;;
         home)
           _message 'no more arguments'

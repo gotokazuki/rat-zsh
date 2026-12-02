@@ -636,4 +636,138 @@ mod tests {
         assert!(st_failed.unknown);
         assert!(st_failed.dirty);
     }
+
+    #[test]
+    fn checkout_rev_supports_commit_sha_and_errors_on_unknown_rev() {
+        let (_tmp, remote_dir, _) = setup_remote_with_branches();
+        let local_dir = _tmp.path().join("local");
+        let url = remote_dir.to_str().unwrap();
+
+        ensure_repo(url, &local_dir, None).unwrap();
+        let repo = Repository::open(&local_dir).unwrap();
+        let target_oid = repo
+            .find_reference("refs/remotes/origin/develop")
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+        let short_sha = &target_oid.to_string()[..7];
+
+        assert_eq!(
+            checkout_rev(&repo, short_sha).unwrap(),
+            SyncOutcome::Updated
+        );
+        assert!(repo.head_detached().unwrap());
+        assert_eq!(repo.head().unwrap().target(), Some(target_oid));
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo dev-v1\n"
+        );
+
+        let err = checkout_rev(&repo, "no-such-rev-xyz").unwrap_err();
+        assert!(format!("{err:#}").contains("rev not found"));
+    }
+
+    #[test]
+    fn checkout_rev_attaches_local_only_branch() {
+        let (_tmp, remote_dir, _) = setup_remote_with_branches();
+        let local_dir = _tmp.path().join("local");
+        let url = remote_dir.to_str().unwrap();
+
+        ensure_repo(url, &local_dir, None).unwrap();
+        let repo = Repository::open(&local_dir).unwrap();
+
+        // Create a local-only branch with a custom commit, then switch back to main
+        let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("local-feature", &head_commit, false).unwrap();
+        repo.set_head("refs/heads/local-feature").unwrap();
+        fs::write(local_dir.join("plugin.zsh"), "echo local-feature\n").unwrap();
+        let feat_oid = commit_all(&repo, "refs/heads/local-feature", "local feature");
+
+        // Switch back to main cleanly
+        checkout_rev(&repo, "main").unwrap();
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo main-v1\n"
+        );
+
+        // Now checkout_rev should attach local-only branch
+        assert_eq!(
+            checkout_rev(&repo, "local-feature").unwrap(),
+            SyncOutcome::Updated
+        );
+        assert!(!repo.head_detached().unwrap());
+        assert_eq!(
+            repo.head().unwrap().name(),
+            Some("refs/heads/local-feature")
+        );
+        assert_eq!(repo.head().unwrap().target(), Some(feat_oid));
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo local-feature\n"
+        );
+    }
+
+    #[test]
+    fn attach_default_branch_falls_back_to_origin_master_and_errors_when_missing() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let repo = Repository::init(&repo_dir).unwrap();
+        repo.remote("origin", "https://example.com/repo.git")
+            .unwrap();
+
+        // Initial commit on refs/heads/temp so we can create refs/remotes/origin/master
+        fs::write(repo_dir.join("a.zsh"), "echo master\n").unwrap();
+        let oid = commit_all(&repo, "refs/heads/temp", "init");
+        repo.set_head("refs/heads/temp").unwrap();
+
+        // No origin/HEAD, origin/main, or origin/master -> error
+        let err = attach_default_branch(&repo).unwrap_err();
+        assert!(format!("{err:#}").contains("could not determine default branch"));
+
+        // Add refs/remotes/origin/master -> attaches to master
+        repo.reference("refs/remotes/origin/master", oid, true, "test")
+            .unwrap();
+        assert_eq!(attach_default_branch(&repo).unwrap(), SyncOutcome::Updated);
+        assert_eq!(repo.head().unwrap().name(), Some("refs/heads/master"));
+        assert_eq!(repo.head().unwrap().target(), Some(oid));
+    }
+
+    #[test]
+    fn is_dirty_detects_untracked_modified_and_staged_changes() {
+        let (_tmp, remote_dir, _) = setup_remote_with_branches();
+        let local_dir = _tmp.path().join("local");
+        let url = remote_dir.to_str().unwrap();
+
+        ensure_repo(url, &local_dir, None).unwrap();
+        let repo = Repository::open(&local_dir).unwrap();
+        assert!(!is_dirty(&repo));
+        assert!(!is_dirty_repo_root(&local_dir));
+        assert!(!is_dirty_repo_root(&_tmp.path().join("nonexistent")));
+
+        // Untracked file
+        let untracked = local_dir.join("new.zsh");
+        fs::write(&untracked, "echo new\n").unwrap();
+        assert!(is_dirty(&repo));
+        assert!(is_dirty_repo_root(&local_dir));
+
+        // Staged file
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new("new.zsh")).unwrap();
+        idx.write().unwrap();
+        assert!(is_dirty(&repo));
+
+        // Clean up staged file, then modify tracked file
+        repo.reset(
+            repo.head().unwrap().peel_to_commit().unwrap().as_object(),
+            git2::ResetType::Hard,
+            None,
+        )
+        .unwrap();
+        assert!(!untracked.exists());
+        assert!(!is_dirty(&repo));
+
+        fs::write(local_dir.join("plugin.zsh"), "echo modified\n").unwrap();
+        assert!(is_dirty(&repo));
+    }
 }

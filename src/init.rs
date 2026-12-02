@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use crate::paths::paths;
-use crate::settings::{is_safe_relative_path, load_config};
+use crate::settings::{Config, is_safe_relative_path, load_config};
 
 /// Quote a path safely as a Zsh single-quoted string.
 ///
@@ -55,10 +55,7 @@ fn resolve_plugin_fpath_dirs(root: &Path, configured: &[String]) -> Vec<String> 
     out
 }
 
-pub fn cmd_init() -> Result<()> {
-    let cfg = load_config()?;
-    let p = paths()?; // has .repos, .plugins, .bin, etc.
-
+fn render_init_script(cfg: &Config, repos_dir: &Path) -> String {
     // Collect absolute fpath dirs from config-driven plugins (type = "fpath")
     let mut fpath_dirs: Vec<String> = Vec::new();
 
@@ -69,7 +66,7 @@ pub fn cmd_init() -> Result<()> {
         }
         // slug = owner/repo -> owner__repo
         let slug = pl.repo.replace('/', "__");
-        let root = p.repos.join(&slug);
+        let root = repos_dir.join(&slug);
         fpath_dirs.extend(resolve_plugin_fpath_dirs(&root, &pl.fpath_dirs));
     }
 
@@ -81,8 +78,13 @@ pub fn cmd_init() -> Result<()> {
     let fpath_snippet = build_fpath_snippet(&fpath_dirs);
 
     // Render final init.zsh (template with {fpath_snippet} placeholder)
-    let script = INIT_ZSH_TEMPLATE.replace("{fpath_snippet}", &fpath_snippet);
+    INIT_ZSH_TEMPLATE.replace("{fpath_snippet}", &fpath_snippet)
+}
 
+pub fn cmd_init() -> Result<()> {
+    let cfg = load_config()?;
+    let p = paths()?; // has .repos, .plugins, .bin, etc.
+    let script = render_init_script(&cfg, &p.repos);
     io::stdout().write_all(script.as_bytes())?;
     Ok(())
 }
@@ -249,5 +251,99 @@ mod tests {
     #[test]
     fn init_template_sets_curl_timeouts_for_update_check() {
         assert!(INIT_ZSH_TEMPLATE.contains("curl -fsSL --connect-timeout 3 --max-time 5"));
+    }
+
+    #[test]
+    fn resolve_plugin_fpath_dirs_returns_empty_when_root_missing() {
+        let tmp = tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        assert!(resolve_plugin_fpath_dirs(&missing, &["src".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn render_init_script_handles_empty_config_and_contains_core_sections() {
+        let tmp = tempdir().unwrap();
+        let cfg = Config {
+            plugins: Vec::new(),
+        };
+        let script = render_init_script(&cfg, tmp.path());
+        assert!(script.contains("# no fpath entries from config.toml"));
+        assert!(script.contains("_RZ_INIT"));
+        assert!(script.contains("compinit"));
+        assert!(script.contains("_rz_tail_slugs"));
+    }
+
+    #[test]
+    fn render_init_script_collects_sorts_and_dedups_fpath_dirs() {
+        use crate::settings::Plugin;
+
+        let tmp = tempdir().unwrap();
+        let repos = tmp.path();
+
+        let dir_b = repos.join("owner__b").join("z-comp");
+        let dir_a = repos.join("owner__a").join("a-comp");
+        let dir_src = repos.join("owner__src").join("src");
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_src).unwrap();
+
+        let cfg = Config {
+            plugins: vec![
+                Plugin {
+                    source: "github".into(),
+                    repo: "owner/b".into(),
+                    rev: None,
+                    file: None,
+                    r#type: Some("fpath".into()),
+                    name: None,
+                    fpath_dirs: vec!["z-comp".into(), "z-comp".into()],
+                    requires: Vec::new(),
+                },
+                Plugin {
+                    source: "github".into(),
+                    repo: "owner/a".into(),
+                    rev: None,
+                    file: None,
+                    r#type: Some("fpath".into()),
+                    name: None,
+                    fpath_dirs: vec!["a-comp".into()],
+                    requires: Vec::new(),
+                },
+                Plugin {
+                    source: "github".into(),
+                    repo: "owner/src".into(),
+                    rev: None,
+                    file: None,
+                    r#type: Some("source".into()),
+                    name: None,
+                    fpath_dirs: vec!["src".into()],
+                    requires: Vec::new(),
+                },
+                Plugin {
+                    source: "github".into(),
+                    repo: "owner/not-cloned".into(),
+                    rev: None,
+                    file: None,
+                    r#type: Some("fpath".into()),
+                    name: None,
+                    fpath_dirs: vec!["src".into()],
+                    requires: Vec::new(),
+                },
+            ],
+        };
+
+        let script = render_init_script(&cfg, repos);
+        let canon_a = fs::canonicalize(&dir_a).unwrap();
+        let canon_b = fs::canonicalize(&dir_b).unwrap();
+        let expected_line = format!(
+            "  fpath=('{}' '{}' $fpath)\n",
+            canon_a.display(),
+            canon_b.display()
+        );
+        assert!(
+            script.contains(&expected_line),
+            "expected fpath line not found:\n{script}"
+        );
+        assert!(!script.contains("owner__src"));
     }
 }

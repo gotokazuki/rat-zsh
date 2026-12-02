@@ -6,9 +6,46 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
+  changes:
+    name: Detect changed files
+    runs-on: ubuntu-latest
+    outputs:
+      zsh: ${{ steps.filter.outputs.zsh }}
+      rust: ${{ steps.filter.outputs.rust }}
+      markdown: ${{ steps.filter.outputs.markdown }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            zsh:
+              - 'install.zsh'
+              - 'contrib/completions/zsh/**'
+              - '.github/workflows/lint.yml'
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'src/**'
+              - 'tests/**'
+              - '.github/workflows/lint.yml'
+            markdown:
+              - 'README.md'
+              - '.markdownlint-cli2.yaml'
+              - '.github/workflows/lint.yml'
+
   zsh-syntax-check:
     name: zsh syntax check
+    needs: changes
+    if: ${{ needs.changes.outputs.zsh == 'true' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -17,10 +54,15 @@ jobs:
         run: |
           command -v zsh || (sudo apt-get update && sudo apt-get install -y zsh)
 
-      - name: Syntax check (install.zsh)
-        run: zsh -n install.zsh
+      - name: Syntax check (install.zsh & zsh completions)
+        run: |
+          zsh -n install.zsh
+          zsh -n contrib/completions/zsh/_rz
+
   rust-lint:
     name: rust clippy
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -36,6 +78,8 @@ jobs:
 
   markdown-lint:
     name: markdownlint
+    needs: changes
+    if: ${{ needs.changes.outputs.markdown == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

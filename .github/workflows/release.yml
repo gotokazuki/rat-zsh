@@ -100,17 +100,14 @@ jobs:
             target: x86_64-unknown-linux-musl
             os: linux
             arch: x86_64
-            use-cross: false
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             os: linux
             arch: aarch64
-            use-cross: true
           - runner: macos-latest
             target: aarch64-apple-darwin
             os: macos
             arch: aarch64
-            use-cross: false
 
     steps:
       - uses: actions/checkout@v5
@@ -123,33 +120,25 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.runner }}-${{ matrix.target }}-${{ matrix.use-cross }}
+          shared-key: ${{ matrix.runner }}-${{ matrix.target }}
 
-      - name: Add target (non-cross)
-        if: ${{ !matrix.use-cross }}
+      - name: Add target and musl toolchain
         shell: bash
         run: |
           set -euo pipefail
           rustup target add ${{ matrix.target }}
           if [[ "${{ matrix.target }}" == *-unknown-linux-musl ]]; then
             sudo apt-get update
-            sudo apt-get install -y musl-tools
+            sudo apt-get install -y musl-tools perl make
+          fi
+          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-musl" ]]; then
+            echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+            echo "AR_aarch64_unknown_linux_musl=ar" >> "$GITHUB_ENV"
+            echo "RANLIB_aarch64_unknown_linux_musl=ranlib" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
           fi
 
-      - name: Install cross (for cross-compiling)
-        if: ${{ matrix.use-cross }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          RUSTFLAGS="--cap-lints=warn" cargo install cross --git https://github.com/cross-rs/cross
-          rustup target add ${{ matrix.target }} || true
-
-      - name: Build (cross)
-        if: ${{ matrix.use-cross }}
-        run: cross build --profile "$PROFILE" --target ${{ matrix.target }}
-
-      - name: Build (cargo)
-        if: ${{ !matrix.use-cross }}
+      - name: Build
         run: cargo build --profile "$PROFILE" --target ${{ matrix.target }}
 
       - name: Package (tar.gz)
