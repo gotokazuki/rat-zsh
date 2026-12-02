@@ -46,10 +46,11 @@ enum Cmd {
     Upgrade,
     /// List parsed plugins
     List {
+        /// Check upstream update status for attached branches
         #[arg(short = 'u', long = "check-update")]
         check_update: bool,
     },
-    /// Show plugins in the effective load order with source/type metadata
+    /// Print the rat-zsh home directory
     Home,
 }
 
