@@ -109,7 +109,7 @@ pub fn fpath_dirs_from_config(
         } else {
             p.clone()
         };
-        if super::fs_scan::extract_slug_from(&target).as_deref() == Some(slug) {
+        if target.is_dir() && super::fs_scan::extract_slug_from(&target).as_deref() == Some(slug) {
             plugin_root = Some(target);
             break;
         }
@@ -235,9 +235,16 @@ pub fn collect_plugins(
             path.clone()
         };
 
+        let link_name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_string();
+
         if let Some(slug) = extract_slug_from(&target) {
             let display = slug.replace("__", "/");
             let item = PluginEntry {
+                link_name,
                 slug: slug.clone(),
                 display,
             };
@@ -247,14 +254,10 @@ pub fn collect_plugins(
                 normal.push(item);
             }
         } else {
-            let disp = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .unwrap_or_default()
-                .to_string();
             normal.push(PluginEntry {
+                link_name: link_name.clone(),
                 slug: String::new(),
-                display: disp,
+                display: link_name,
             });
         }
     }

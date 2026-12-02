@@ -6,12 +6,14 @@ use super::fs_scan;
 
 /// Represents a discovered plugin entry.
 ///
+/// - `link_name`: Entry filename inside `plugins/` (matches `Plugin.name` or repo slug).
 /// - `slug`: Internal identifier derived from the repo path, e.g.
 ///   `"zsh-users__zsh-autosuggestions"`.
 /// - `display`: Human-friendly display name, e.g.
 ///   `"zsh-users/zsh-autosuggestions"`.
 #[derive(Debug, Clone)]
 pub struct PluginEntry {
+    pub link_name: String,
     pub slug: String,
     pub display: String,
 }
@@ -44,7 +46,11 @@ pub fn resolve_order() -> Result<Vec<PluginEntry>> {
         &TAIL_SLUGS.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
     )?;
 
-    normal.sort_by(|a, b| a.display.cmp(&b.display));
+    normal.sort_by(|a, b| {
+        a.display
+            .cmp(&b.display)
+            .then_with(|| a.link_name.cmp(&b.link_name))
+    });
 
     let mut ordered = Vec::with_capacity(normal.len() + tail.len());
     ordered.extend(normal);

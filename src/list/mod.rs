@@ -1,6 +1,6 @@
 use crate::git::{UpdateStatus, attached_update_status, is_dirty_repo_root};
 use crate::paths::paths;
-use crate::settings::load_config;
+use crate::settings::{Plugin, load_config};
 use anyhow::Result;
 use colored::Colorize;
 use order::{PluginEntry, resolve_order};
@@ -11,13 +11,61 @@ use std::path::{Path, PathBuf};
 mod fs_scan;
 mod order;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Meta {
     source: String,
     ty: String,
     name: Option<String>,
     fpath_dirs: Vec<String>,
     rev: Option<String>,
+}
+
+/// Lookup table for plugin metadata that supports multiple plugins from the same repository.
+///
+/// Primary key is the plugin's effective link name (`Plugin.name` or repo slug).
+/// Falls back to `slug` only when a single plugin in config uses that repo slug.
+struct MetaLookup {
+    by_link_name: HashMap<String, Meta>,
+    by_unique_slug: HashMap<String, Option<Meta>>,
+}
+
+impl MetaLookup {
+    fn from_plugins(plugins: &[Plugin]) -> Self {
+        let mut by_link_name = HashMap::new();
+        let mut by_unique_slug: HashMap<String, Option<Meta>> = HashMap::new();
+
+        for pl in plugins {
+            let slug = pl.repo.replace('/', "__");
+            let link_name = pl.name.clone().unwrap_or_else(|| slug.clone());
+            let meta = Meta {
+                source: pl.source.clone(),
+                ty: pl.r#type.as_deref().unwrap_or("source").to_string(),
+                name: pl.name.clone(),
+                fpath_dirs: pl.fpath_dirs.clone(),
+                rev: pl.rev.clone(),
+            };
+
+            by_link_name.insert(link_name, meta.clone());
+            by_unique_slug
+                .entry(slug)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(meta));
+        }
+
+        Self {
+            by_link_name,
+            by_unique_slug,
+        }
+    }
+
+    fn get(&self, entry: &PluginEntry) -> Option<&Meta> {
+        if let Some(m) = self.by_link_name.get(&entry.link_name) {
+            return Some(m);
+        }
+        self.by_unique_slug
+            .get(&entry.slug)
+            .and_then(|opt| opt.as_ref())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,20 +302,7 @@ fn fmt_role(role: &str) -> String {
 /// Returns an error if configuration loading fails or if plugin directory scanning fails.
 pub fn cmd_list(check_update: bool) -> Result<()> {
     let cfg = load_config()?;
-    let mut meta: HashMap<String, Meta> = HashMap::new();
-    for pl in cfg.plugins {
-        let slug = pl.repo.replace('/', "__");
-        meta.insert(
-            slug,
-            Meta {
-                source: pl.source.clone(),
-                ty: pl.r#type.as_deref().unwrap_or("source").to_string(),
-                name: pl.name.clone(),
-                fpath_dirs: pl.fpath_dirs.clone(),
-                rev: pl.rev.clone(),
-            },
-        );
-    }
+    let meta = MetaLookup::from_plugins(&cfg.plugins);
 
     let p = paths()?;
     let ordered: Vec<PluginEntry> = resolve_order()?;
@@ -275,7 +310,7 @@ pub fn cmd_list(check_update: bool) -> Result<()> {
     println!("{}", "Source order".bold());
 
     for e in &ordered {
-        if let Some(m) = meta.get(&e.slug).cloned() {
+        if let Some(m) = meta.get(e).cloned() {
             if m.ty == "fpath" {
                 continue;
             }
@@ -334,7 +369,7 @@ pub fn cmd_list(check_update: bool) -> Result<()> {
         if e.slug.is_empty() {
             continue;
         }
-        if let Some(m) = meta.get(&e.slug).cloned() {
+        if let Some(m) = meta.get(e).cloned() {
             if m.ty != "fpath" {
                 continue;
             }
@@ -428,4 +463,99 @@ fn fmt_update_suffix_from_status(st: &UpdateStatus) -> String {
     }
 
     format!(" {}", parts.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_plugin(
+        repo: &str,
+        name: Option<&str>,
+        ty: Option<&str>,
+        fpath_dirs: Vec<&str>,
+    ) -> Plugin {
+        Plugin {
+            source: "github".into(),
+            repo: repo.into(),
+            rev: None,
+            file: None,
+            r#type: ty.map(str::to_string),
+            name: name.map(str::to_string),
+            fpath_dirs: fpath_dirs.into_iter().map(str::to_string).collect(),
+            requires: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn meta_lookup_distinguishes_multiple_plugins_from_same_repo() {
+        let plugins = vec![
+            make_plugin("ohmyzsh/ohmyzsh", Some("clipboard"), Some("source"), vec![]),
+            make_plugin("ohmyzsh/ohmyzsh", Some("copypath"), Some("source"), vec![]),
+            make_plugin(
+                "ohmyzsh/ohmyzsh",
+                Some("omz-comps"),
+                Some("fpath"),
+                vec!["completions"],
+            ),
+        ];
+
+        let lookup = MetaLookup::from_plugins(&plugins);
+
+        let e_clip = PluginEntry {
+            link_name: "clipboard".into(),
+            slug: "ohmyzsh__ohmyzsh".into(),
+            display: "ohmyzsh/ohmyzsh".into(),
+        };
+        let e_copy = PluginEntry {
+            link_name: "copypath".into(),
+            slug: "ohmyzsh__ohmyzsh".into(),
+            display: "ohmyzsh/ohmyzsh".into(),
+        };
+        let e_comp = PluginEntry {
+            link_name: "omz-comps".into(),
+            slug: "ohmyzsh__ohmyzsh".into(),
+            display: "ohmyzsh/ohmyzsh".into(),
+        };
+        let e_unknown = PluginEntry {
+            link_name: "manual-link".into(),
+            slug: "ohmyzsh__ohmyzsh".into(),
+            display: "ohmyzsh/ohmyzsh".into(),
+        };
+
+        let m_clip = lookup.get(&e_clip).expect("clipboard meta");
+        assert_eq!(m_clip.name.as_deref(), Some("clipboard"));
+        assert_eq!(m_clip.ty, "source");
+
+        let m_copy = lookup.get(&e_copy).expect("copypath meta");
+        assert_eq!(m_copy.name.as_deref(), Some("copypath"));
+        assert_eq!(m_copy.ty, "source");
+
+        let m_comp = lookup.get(&e_comp).expect("omz-comps meta");
+        assert_eq!(m_comp.name.as_deref(), Some("omz-comps"));
+        assert_eq!(m_comp.ty, "fpath");
+        assert_eq!(m_comp.fpath_dirs, vec!["completions"]);
+
+        // Ambiguous slug without matching link_name must not misattribute another plugin's metadata
+        assert!(lookup.get(&e_unknown).is_none());
+    }
+
+    #[test]
+    fn meta_lookup_falls_back_to_unique_slug_when_single_plugin_uses_repo() {
+        let plugins = vec![make_plugin(
+            "zsh-users/zsh-autosuggestions",
+            None,
+            None,
+            vec![],
+        )];
+        let lookup = MetaLookup::from_plugins(&plugins);
+
+        let entry = PluginEntry {
+            link_name: "custom-manual-link".into(),
+            slug: "zsh-users__zsh-autosuggestions".into(),
+            display: "zsh-users/zsh-autosuggestions".into(),
+        };
+        let meta = lookup.get(&entry).expect("unique slug fallback");
+        assert_eq!(meta.ty, "source");
+    }
 }
