@@ -112,6 +112,15 @@ pub fn download_to_temp(client: &Client, url: &str) -> Result<NamedTempFile> {
     Ok(tmp)
 }
 
+/// Download a UTF-8 text asset (such as `SHA256SUMS.txt`) from GitHub.
+///
+/// # Errors
+/// - Returns an error if the request fails or returns a non-success status.
+pub fn download_text(client: &Client, url: &str) -> Result<String> {
+    let text = client.get(url).send()?.error_for_status()?.text()?;
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +196,29 @@ mod tests {
         assert_eq!(saved, body);
 
         m.assert();
+    }
+
+    #[test]
+    fn download_text_fetches_body_and_errors_on_http_failure() {
+        let server = MockServer::start();
+        let ok_mock = server.mock(|when, then| {
+            when.method(GET).path("/SHA256SUMS.txt");
+            then.status(200)
+                .header("Content-Type", "text/plain")
+                .body("deadbeef  rz.tar.gz\n");
+        });
+        let err_mock = server.mock(|when, then| {
+            when.method(GET).path("/missing.txt");
+            then.status(404);
+        });
+
+        let client = gh_client().expect("client");
+        let got = download_text(&client, &format!("{}/SHA256SUMS.txt", server.base_url()))
+            .expect("download_text ok");
+        assert_eq!(got, "deadbeef  rz.tar.gz\n");
+        ok_mock.assert();
+
+        assert!(download_text(&client, &format!("{}/missing.txt", server.base_url())).is_err());
+        err_mock.assert();
     }
 }

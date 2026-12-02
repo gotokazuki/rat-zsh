@@ -1,6 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
+use std::path::{Component, Path};
 
 use crate::paths::{Paths, paths};
 
@@ -47,6 +48,136 @@ pub struct Plugin {
     pub requires: Vec<String>,
 }
 
+/// Check whether `s` consists of exactly one normal path component
+/// (no separators, no `.` or `..`, no NUL or backslashes).
+fn is_single_normal_component(s: &str) -> bool {
+    if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(s).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Check whether `raw` is a safe relative path without `..`, root/prefix components,
+/// backslashes, or NUL bytes.
+pub(crate) fn is_safe_relative_path(raw: &str, allow_cur_dir_only: bool) -> bool {
+    if raw.trim().is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return false;
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return false;
+    }
+
+    let mut has_normal = false;
+    let mut has_cur = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => has_cur = true,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+
+    has_normal || (allow_cur_dir_only && has_cur)
+}
+
+fn validate_repo(source: &str, repo: &str) -> Result<()> {
+    if repo.trim().is_empty() {
+        bail!("plugin `repo` must not be empty");
+    }
+    if repo != repo.trim()
+        || repo.contains('\\')
+        || repo.contains('\0')
+        || repo.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("invalid plugin `repo`: {:?}", repo);
+    }
+    if repo.starts_with('/') || repo.ends_with('/') {
+        bail!(
+            "invalid plugin `repo`: {:?} (must not start or end with '/')",
+            repo
+        );
+    }
+
+    let segments: Vec<&str> = repo.split('/').collect();
+    if (source.is_empty() || source == "github") && segments.len() != 2 {
+        bail!(
+            "invalid plugin `repo` for github source: {:?} (expected 'owner/repo')",
+            repo
+        );
+    }
+
+    for seg in &segments {
+        if !is_single_normal_component(seg) {
+            bail!(
+                "invalid plugin `repo`: {:?} (contains unsafe path segment {:?})",
+                repo,
+                seg
+            );
+        }
+    }
+
+    let slug = repo.replace('/', "__");
+    if !is_single_normal_component(&slug) {
+        bail!("invalid plugin `repo`: {:?} (unsafe derived slug)", repo);
+    }
+
+    Ok(())
+}
+
+impl Plugin {
+    /// Validate plugin configuration fields against path traversal and malformed identifiers.
+    pub fn validate(&self) -> Result<()> {
+        validate_repo(&self.source, &self.repo)?;
+
+        if let Some(name) = &self.name
+            && (name.trim().is_empty()
+                || name.chars().any(char::is_control)
+                || !is_single_normal_component(name))
+        {
+            bail!(
+                "invalid plugin `name` for {}: {:?} (must be a single safe path component)",
+                self.repo,
+                name
+            );
+        }
+
+        if let Some(file) = &self.file
+            && !is_safe_relative_path(file, false)
+        {
+            bail!(
+                "invalid plugin `file` for {}: {:?} (must be a relative path within the repository)",
+                self.repo,
+                file
+            );
+        }
+
+        for dir in &self.fpath_dirs {
+            if !is_safe_relative_path(dir, true) {
+                bail!(
+                    "invalid `fpath_dirs` entry for {}: {:?} (must be a relative path within the repository)",
+                    self.repo,
+                    dir
+                );
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Config {
+    /// Validate all plugin entries in the configuration.
+    pub fn validate(&self) -> Result<()> {
+        for (idx, pl) in self.plugins.iter().enumerate() {
+            pl.validate()
+                .with_context(|| format!("invalid plugin configuration at plugins[{}]", idx))?;
+        }
+        Ok(())
+    }
+}
+
 /// Load and parse a configuration file from the given path.
 ///
 /// This is a lower-level helper used by [`load_config`], which resolves
@@ -61,11 +192,14 @@ pub struct Plugin {
 /// # Errors
 /// - Returns an error if the file does not exist or cannot be read.
 /// - Returns an error if the TOML content is invalid.
+/// - Returns an error if any plugin entry fails validation.
 pub fn load_config_from(path: &std::path::Path) -> Result<Config> {
     let txt = fs::read_to_string(path)
         .with_context(|| format!("config not found: {}", path.display()))?;
     let cfg: Config = toml::from_str(&txt)
         .with_context(|| format!("failed to parse config: {}", path.display()))?;
+    cfg.validate()
+        .with_context(|| format!("invalid config: {}", path.display()))?;
     Ok(cfg)
 }
 
@@ -175,5 +309,142 @@ mod tests {
         let cfg = load_config().unwrap();
         assert_eq!(cfg.plugins.len(), 1);
         assert_eq!(cfg.plugins[0].repo, "olets/zsh-abbr");
+    }
+
+    fn base_plugin() -> Plugin {
+        Plugin {
+            source: "github".into(),
+            repo: "owner/repo".into(),
+            rev: None,
+            file: None,
+            r#type: None,
+            name: None,
+            fpath_dirs: Vec::new(),
+            requires: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_valid_plugin_fields() {
+        let mut pl = base_plugin();
+        pl.name = Some("my-plugin.zsh".into());
+        pl.file = Some("plugins/foo/bar.plugin.zsh".into());
+        pl.fpath_dirs = vec![".".into(), "src".into(), "contrib/completions/zsh".into()];
+        assert!(pl.validate().is_ok());
+
+        // Custom URL source with multi-segment repo slug
+        let mut custom = base_plugin();
+        custom.source = "https://example.com/group/sub/repo.git".into();
+        custom.repo = "group/sub/repo".into();
+        assert!(custom.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_repo() {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../evil",
+            "owner/..",
+            "owner/.",
+            "/owner/repo",
+            "owner/repo/",
+            "owner//repo",
+            "owner/repo/extra",
+            "owner\\repo",
+            "just-one",
+            "owner/repo with space",
+        ] {
+            let mut pl = base_plugin();
+            pl.repo = bad.into();
+            assert!(
+                pl.validate().is_err(),
+                "expected repo={bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_name() {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "/abs",
+            "a\\b",
+            "bad\nname",
+        ] {
+            let mut pl = base_plugin();
+            pl.name = Some(bad.into());
+            assert!(
+                pl.validate().is_err(),
+                "expected name={bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_file() {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secret.zsh",
+            "sub/../../secret.zsh",
+            "/etc/passwd",
+            "sub\\file.zsh",
+        ] {
+            let mut pl = base_plugin();
+            pl.file = Some(bad.into());
+            assert!(
+                pl.validate().is_err(),
+                "expected file={bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_fpath_dirs() {
+        for bad in [
+            "",
+            "   ",
+            "..",
+            "../outside",
+            "src/../../outside",
+            "/etc",
+            "/tmp/evil",
+            "src\\sub",
+        ] {
+            let mut pl = base_plugin();
+            pl.fpath_dirs = vec![bad.into()];
+            assert!(
+                pl.validate().is_err(),
+                "expected fpath_dirs=[{bad:?}] to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn load_config_from_rejects_path_traversal_entries() {
+        let tmp = tempdir().unwrap();
+        let cfg_path = tmp.path().join("bad.toml");
+        let toml = r#"
+            [[plugins]]
+            source = "github"
+            repo = "owner/repo"
+            name = "../../.zshrc"
+        "#;
+        std::fs::write(&cfg_path, toml).unwrap();
+
+        let err = load_config_from(&cfg_path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("invalid config"));
+        assert!(msg.contains("invalid plugin `name`"));
     }
 }
