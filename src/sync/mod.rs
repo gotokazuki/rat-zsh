@@ -18,7 +18,7 @@ use std::time::Duration;
 /// Synchronize plugins defined in `config.toml`.
 ///
 /// High-level flow:
-/// 1. Ensure directory layout under `~/.rz` (`bin/`, `plugins/`, `repos/`, and the parent of `config.toml`).
+/// 1. Ensure directory layout under `~/.rz` (`bin/`, `plugins/`, `repos/`).
 /// 2. Load configuration and build a list of jobs to run (see [`jobs::build_jobs`]).
 /// 3. Run clone/fetch + link resolution **in parallel** with progress spinners.
 ///    - For `source`-type plugins: resolve the source file inside the repo (or use `file` hint) and symlink it.
@@ -32,9 +32,6 @@ pub fn cmd_sync() -> Result<()> {
     fs::create_dir_all(&p.bin)?;
     fs::create_dir_all(&p.plugins)?;
     fs::create_dir_all(&p.repos)?;
-    if let Some(parent) = p.config.parent() {
-        fs::create_dir_all(parent)?;
-    }
 
     let cfg = load_config()?;
     if cfg.plugins.is_empty() {

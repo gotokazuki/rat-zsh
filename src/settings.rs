@@ -49,8 +49,8 @@ pub struct Plugin {
 
 /// Load and parse a configuration file from the given path.
 ///
-/// This is a lower-level helper used by [`load_config`], which always
-/// resolves to the default path (`~/.rz/config.toml`).
+/// This is a lower-level helper used by [`load_config`], which resolves
+/// the path via [`paths()`] (`$RZ_CONFIG` if set, otherwise `$(rz home)/config.toml`).
 ///
 /// # Arguments
 /// - `path`: Path to a TOML file containing plugin configuration.
@@ -64,7 +64,8 @@ pub struct Plugin {
 pub fn load_config_from(path: &std::path::Path) -> Result<Config> {
     let txt = fs::read_to_string(path)
         .with_context(|| format!("config not found: {}", path.display()))?;
-    let cfg: Config = toml::from_str(&txt).context("failed to parse config.toml")?;
+    let cfg: Config = toml::from_str(&txt)
+        .with_context(|| format!("failed to parse config: {}", path.display()))?;
     Ok(cfg)
 }
 
@@ -85,8 +86,35 @@ pub fn load_config() -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
+    use std::ffi::OsString;
     use std::io::Write;
     use tempfile::tempdir;
+
+    struct RzConfigGuard(Option<OsString>);
+
+    impl RzConfigGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let prev = std::env::var_os("RZ_CONFIG");
+            // SAFETY: Tests using this guard are serialized with `#[serial]`.
+            unsafe {
+                std::env::set_var("RZ_CONFIG", path);
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for RzConfigGuard {
+        fn drop(&mut self) {
+            // SAFETY: Tests using this guard are serialized with `#[serial]`.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RZ_CONFIG", v),
+                    None => std::env::remove_var("RZ_CONFIG"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn load_config_from_reads_valid_toml() {
@@ -117,5 +145,35 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("config not found"));
         assert!(msg.contains("nope.toml"));
+    }
+
+    #[test]
+    fn load_config_from_errors_with_path_on_invalid_toml() {
+        let tmp = tempdir().unwrap();
+        let cfg_path = tmp.path().join("broken.toml");
+        std::fs::write(&cfg_path, "[[plugins]\n").unwrap();
+
+        let err = load_config_from(&cfg_path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("failed to parse config"));
+        assert!(msg.contains("broken.toml"));
+    }
+
+    #[test]
+    #[serial]
+    fn load_config_uses_rz_config_env_var() {
+        let tmp = tempdir().unwrap();
+        let cfg_path = tmp.path().join("dotfiles-rz.toml");
+        let toml = r#"
+            [[plugins]]
+            source = "github"
+            repo   = "olets/zsh-abbr"
+        "#;
+        std::fs::write(&cfg_path, toml).unwrap();
+
+        let _guard = RzConfigGuard::set(&cfg_path);
+        let cfg = load_config().unwrap();
+        assert_eq!(cfg.plugins.len(), 1);
+        assert_eq!(cfg.plugins[0].repo, "olets/zsh-abbr");
     }
 }
