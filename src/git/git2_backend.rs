@@ -4,7 +4,9 @@ use git2::{
     SubmoduleUpdateOptions,
     build::{CheckoutBuilder, RepoBuilder},
 };
-use std::path::Path;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncOutcome {
@@ -289,30 +291,7 @@ pub fn is_dirty_repo_root(repo_root: &Path) -> bool {
     }
 }
 
-pub fn attached_update_status(repo_root: &Path, branch: &str) -> UpdateStatus {
-    let repo = match Repository::open(repo_root) {
-        Ok(r) => r,
-        Err(_) => {
-            return UpdateStatus {
-                unknown: true,
-                dirty: false,
-                ahead: 0,
-                behind: 0,
-            };
-        }
-    };
-
-    let dirty = is_dirty(&repo);
-
-    if fetch_origin(&repo).is_err() {
-        return UpdateStatus {
-            unknown: true,
-            dirty,
-            ahead: 0,
-            behind: 0,
-        };
-    }
-
+fn compute_attached_status(repo: &Repository, branch: &str, dirty: bool) -> UpdateStatus {
     let local_refname = format!("refs/heads/{}", branch);
     let upstream_refname = format!("refs/remotes/origin/{}", branch);
 
@@ -355,6 +334,61 @@ pub fn attached_update_status(repo_root: &Path, branch: &str) -> UpdateStatus {
         ahead,
         behind,
     }
+}
+
+/// Fetch `origin` in parallel for each unique repository path.
+///
+/// Deduplicates input paths so the same repository is never fetched concurrently.
+/// Returns a map from repository root to whether `fetch_origin` succeeded.
+pub fn fetch_repos_parallel(repo_roots: &[PathBuf]) -> HashMap<PathBuf, bool> {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<&PathBuf> = HashSet::new();
+    for root in repo_roots {
+        if seen.insert(root) {
+            unique.push(root.clone());
+        }
+    }
+
+    unique
+        .into_par_iter()
+        .map(|root| {
+            let ok = Repository::open(&root)
+                .map(|repo| fetch_origin(&repo).is_ok())
+                .unwrap_or(false);
+            (root, ok)
+        })
+        .collect()
+}
+
+/// Compute update status for an attached branch using already-fetched remote refs.
+pub fn attached_update_status_cached(
+    repo_root: &Path,
+    branch: &str,
+    fetch_ok: bool,
+) -> UpdateStatus {
+    let repo = match Repository::open(repo_root) {
+        Ok(r) => r,
+        Err(_) => {
+            return UpdateStatus {
+                unknown: true,
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+            };
+        }
+    };
+
+    let dirty = is_dirty(&repo);
+    if !fetch_ok {
+        return UpdateStatus {
+            unknown: true,
+            dirty,
+            ahead: 0,
+            behind: 0,
+        };
+    }
+
+    compute_attached_status(&repo, branch, dirty)
 }
 
 #[cfg(test)]
@@ -545,5 +579,61 @@ mod tests {
             fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
             "echo main-v1\n"
         );
+    }
+
+    #[test]
+    fn fetch_repos_parallel_deduplicates_and_reports_behind_status() {
+        let (_tmp, remote_dir, seed_dir) = setup_remote_with_branches();
+        let local_a = _tmp.path().join("local-a");
+        let local_b = _tmp.path().join("local-b");
+        let missing = _tmp.path().join("does-not-exist");
+        let url = remote_dir.to_str().unwrap();
+
+        ensure_repo(url, &local_a, None).unwrap();
+        ensure_repo(url, &local_b, Some("develop")).unwrap();
+
+        // Push a new commit to remote main so local_a becomes 1 commit behind
+        let seed = Repository::open(&seed_dir).unwrap();
+        seed.set_head("refs/heads/main").unwrap();
+        let mut co = CheckoutBuilder::new();
+        co.force();
+        seed.checkout_head(Some(&mut co)).unwrap();
+        fs::write(seed_dir.join("plugin.zsh"), "echo main-v2\n").unwrap();
+        commit_all(&seed, "refs/heads/main", "main v2");
+        seed.find_remote("origin")
+            .unwrap()
+            .push(&["refs/heads/main:refs/heads/main"], None)
+            .unwrap();
+
+        // Make local_b dirty
+        fs::write(local_b.join("untracked.zsh"), "echo dirty\n").unwrap();
+
+        // Include duplicate paths to verify deduplication without concurrent fetch races
+        let results = fetch_repos_parallel(&[
+            local_a.clone(),
+            local_b.clone(),
+            local_a.clone(),
+            missing.clone(),
+        ]);
+
+        assert_eq!(results.get(&local_a), Some(&true));
+        assert_eq!(results.get(&local_b), Some(&true));
+        assert_eq!(results.get(&missing), Some(&false));
+
+        let st_a = attached_update_status_cached(&local_a, "main", true);
+        assert!(!st_a.unknown);
+        assert!(!st_a.dirty);
+        assert_eq!(st_a.ahead, 0);
+        assert_eq!(st_a.behind, 1);
+
+        let st_b = attached_update_status_cached(&local_b, "develop", true);
+        assert!(!st_b.unknown);
+        assert!(st_b.dirty);
+        assert_eq!(st_b.ahead, 0);
+        assert_eq!(st_b.behind, 0);
+
+        let st_failed = attached_update_status_cached(&local_b, "develop", false);
+        assert!(st_failed.unknown);
+        assert!(st_failed.dirty);
     }
 }

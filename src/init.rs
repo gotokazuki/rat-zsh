@@ -126,7 +126,7 @@ if [[ -z "${_RZ_INIT:-}" ]]; then
         typeset current latest api
         current="$("$RZ_BIN/rz" --version 2>/dev/null | awk '{print $2}')"
         api="https://api.github.com/repos/gotokazuki/rat-zsh/releases/latest"
-        latest="$(curl -fsSL "$api" 2>/dev/null | grep -oE '"tag_name": *"[^"]+"' | sed -E 's/.*"([^"]+)".*/\1/')"
+        latest="$(curl -fsSL --connect-timeout 3 --max-time 5 "$api" 2>/dev/null | grep -oE '"tag_name": *"[^"]+"' | sed -E 's/.*"([^"]+)".*/\1/')"
 
         # Normalize
         current_n="${current#v}"
@@ -244,5 +244,10 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(got, vec![expected]);
+    }
+
+    #[test]
+    fn init_template_sets_curl_timeouts_for_update_check() {
+        assert!(INIT_ZSH_TEMPLATE.contains("curl -fsSL --connect-timeout 3 --max-time 5"));
     }
 }

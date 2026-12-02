@@ -1,9 +1,12 @@
-use crate::git::{UpdateStatus, attached_update_status, is_dirty_repo_root};
+use crate::git::{
+    UpdateStatus, attached_update_status_cached, fetch_repos_parallel, is_dirty_repo_root,
+};
 use crate::paths::paths;
 use crate::settings::{Plugin, load_config};
 use anyhow::Result;
 use colored::Colorize;
 use order::{PluginEntry, resolve_order};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -300,6 +303,48 @@ fn fmt_role(role: &str) -> String {
 ///
 /// # Errors
 /// Returns an error if configuration loading fails or if plugin directory scanning fails.
+enum SourceRow {
+    Managed {
+        shown: String,
+        source: String,
+        repo_root: PathBuf,
+        parts: RevParts,
+    },
+    Unmanaged {
+        display: String,
+    },
+}
+
+struct FpathRow {
+    shown: String,
+    source: String,
+    dir_part: String,
+    repo_root: PathBuf,
+    parts: RevParts,
+}
+
+fn compute_git_status_suffix(
+    repo_root: &Path,
+    kind: Option<&RevKind>,
+    fetch_results: &HashMap<PathBuf, bool>,
+) -> String {
+    match kind {
+        Some(RevKind::Branch { name }) => {
+            let fetch_ok = fetch_results.get(repo_root).copied().unwrap_or(false);
+            let st = attached_update_status_cached(repo_root, name, fetch_ok);
+            fmt_update_suffix_from_status(&st)
+        }
+        Some(RevKind::Detached) | Some(RevKind::Tag { .. }) => {
+            if is_dirty_repo_root(repo_root) {
+                format!(" {}", "*".red().bold())
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn cmd_list(check_update: bool) -> Result<()> {
     let cfg = load_config()?;
     let meta = MetaLookup::from_plugins(&cfg.plugins);
@@ -307,7 +352,9 @@ pub fn cmd_list(check_update: bool) -> Result<()> {
     let p = paths()?;
     let ordered: Vec<PluginEntry> = resolve_order()?;
 
-    println!("{}", "Source order".bold());
+    let mut source_rows: Vec<SourceRow> = Vec::new();
+    let mut fpath_rows: Vec<FpathRow> = Vec::new();
+    let mut branch_repos: Vec<PathBuf> = Vec::new();
 
     for e in &ordered {
         if let Some(m) = meta.get(e).cloned() {
@@ -317,54 +364,22 @@ pub fn cmd_list(check_update: bool) -> Result<()> {
             let shown = m.name.unwrap_or_else(|| e.display.clone());
             let repo_root = p.repos.join(&e.slug);
             let parts = rev_parts_for_repo("source", m.rev.as_ref(), &repo_root);
-
-            let kind = fmt_kind(&parts.kind);
-            let commit = fmt_commit(&parts.commit_short);
-            let role = fmt_role(parts.role_label);
-
-            let git_status = if check_update {
-                match &parts.kind {
-                    Some(RevKind::Branch { name }) => {
-                        let st = attached_update_status(&repo_root, name);
-                        fmt_update_suffix_from_status(&st)
-                    }
-                    Some(RevKind::Detached) | Some(RevKind::Tag { .. }) => {
-                        if is_dirty_repo_root(&repo_root) {
-                            format!(" {}", "*".red().bold())
-                        } else {
-                            String::new()
-                        }
-                    }
-                    _ => String::new(),
-                }
-            } else {
-                String::new()
-            };
-
-            println!(
-                "{} {} ({}) {}{}{}{}",
-                "-".dimmed(),
-                shown.bold().white(),
-                m.source.cyan(),
-                role,
-                if kind.is_empty() {
-                    "".to_string()
-                } else {
-                    format!(" {}", kind)
-                },
-                if commit.is_empty() {
-                    "".to_string()
-                } else {
-                    format!(" {}", commit)
-                },
-                git_status,
-            );
+            if check_update && matches!(parts.kind, Some(RevKind::Branch { .. })) {
+                branch_repos.push(repo_root.clone());
+            }
+            source_rows.push(SourceRow::Managed {
+                shown,
+                source: m.source,
+                repo_root,
+                parts,
+            });
         } else {
-            println!("- {}", e.display);
+            source_rows.push(SourceRow::Unmanaged {
+                display: e.display.clone(),
+            });
         }
     }
 
-    println!("\n{}", "fpath".bold());
     for e in &ordered {
         if e.slug.is_empty() {
             continue;
@@ -385,48 +400,113 @@ pub fn cmd_list(check_update: bool) -> Result<()> {
             let repo_root = p.repos.join(&e.slug);
             let mut parts = rev_parts_for_repo("fpath", m.rev.as_ref(), &repo_root);
             parts.fpath_dirs = dirs;
-
-            let kind = fmt_kind(&parts.kind);
-            let commit = fmt_commit(&parts.commit_short);
-
-            let git_status = if check_update {
-                match &parts.kind {
-                    Some(RevKind::Branch { name }) => {
-                        let st = attached_update_status(&repo_root, name);
-                        fmt_update_suffix_from_status(&st)
-                    }
-                    Some(RevKind::Detached) | Some(RevKind::Tag { .. }) => {
-                        if is_dirty_repo_root(&repo_root) {
-                            format!(" {}", "*".red().bold())
-                        } else {
-                            String::new()
-                        }
-                    }
-                    _ => String::new(),
-                }
-            } else {
-                String::new()
-            };
-
-            println!(
-                "{} {} ({}) {}{}{}{}",
-                "-".dimmed(),
-                shown.bold().white(),
-                m.source.cyan(),
+            if check_update && matches!(parts.kind, Some(RevKind::Branch { .. })) {
+                branch_repos.push(repo_root.clone());
+            }
+            fpath_rows.push(FpathRow {
+                shown,
+                source: m.source,
                 dir_part,
-                if kind.is_empty() {
-                    "".to_string()
-                } else {
-                    kind.to_string()
-                },
-                if commit.is_empty() {
-                    "".to_string()
-                } else {
-                    format!(" {}", commit)
-                },
-                git_status,
-            );
+                repo_root,
+                parts,
+            });
         }
+    }
+
+    // Perform deduplicated parallel Git fetches across all source & fpath repos
+    let fetch_results = if check_update {
+        fetch_repos_parallel(&branch_repos)
+    } else {
+        HashMap::new()
+    };
+
+    // Compute git status suffixes in parallel while preserving original row order
+    let source_statuses: Vec<String> = if check_update {
+        source_rows
+            .par_iter()
+            .map(|row| match row {
+                SourceRow::Managed {
+                    repo_root, parts, ..
+                } => compute_git_status_suffix(repo_root, parts.kind.as_ref(), &fetch_results),
+                SourceRow::Unmanaged { .. } => String::new(),
+            })
+            .collect()
+    } else {
+        vec![String::new(); source_rows.len()]
+    };
+
+    let fpath_statuses: Vec<String> = if check_update {
+        fpath_rows
+            .par_iter()
+            .map(|row| {
+                compute_git_status_suffix(&row.repo_root, row.parts.kind.as_ref(), &fetch_results)
+            })
+            .collect()
+    } else {
+        vec![String::new(); fpath_rows.len()]
+    };
+
+    println!("{}", "Source order".bold());
+    for (row, git_status) in source_rows.iter().zip(source_statuses.iter()) {
+        match row {
+            SourceRow::Managed {
+                shown,
+                source,
+                parts,
+                ..
+            } => {
+                let kind = fmt_kind(&parts.kind);
+                let commit = fmt_commit(&parts.commit_short);
+                let role = fmt_role(parts.role_label);
+
+                println!(
+                    "{} {} ({}) {}{}{}{}",
+                    "-".dimmed(),
+                    shown.bold().white(),
+                    source.cyan(),
+                    role,
+                    if kind.is_empty() {
+                        "".to_string()
+                    } else {
+                        format!(" {}", kind)
+                    },
+                    if commit.is_empty() {
+                        "".to_string()
+                    } else {
+                        format!(" {}", commit)
+                    },
+                    git_status,
+                );
+            }
+            SourceRow::Unmanaged { display } => {
+                println!("- {}", display);
+            }
+        }
+    }
+
+    println!("\n{}", "fpath".bold());
+    for (row, git_status) in fpath_rows.iter().zip(fpath_statuses.iter()) {
+        let kind = fmt_kind(&row.parts.kind);
+        let commit = fmt_commit(&row.parts.commit_short);
+
+        println!(
+            "{} {} ({}) {}{}{}{}",
+            "-".dimmed(),
+            row.shown.bold().white(),
+            row.source.cyan(),
+            row.dir_part,
+            if kind.is_empty() {
+                "".to_string()
+            } else {
+                kind.to_string()
+            },
+            if commit.is_empty() {
+                "".to_string()
+            } else {
+                format!(" {}", commit)
+            },
+            git_status,
+        );
     }
 
     Ok(())
