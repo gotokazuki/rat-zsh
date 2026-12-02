@@ -3,14 +3,22 @@ name: Test
 on:
   pull_request:
     paths:
-      - '.github/workflows/**'
+      - '.github/workflows/test.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'src/**'
+      - 'tests/**'
+      - 'install.zsh'
   push:
     branches:
       - main
     paths:
-      - '.github/workflows/**'
+      - '.github/workflows/test.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'src/**'
+      - 'tests/**'
+      - 'install.zsh'
 
 jobs:
   test:
