@@ -1,10 +1,16 @@
 use anyhow::{Context, Result, anyhow};
 use git2::{
-    BranchType, Cred, FetchOptions, ObjectType, Reference, RemoteCallbacks, Repository, ResetType,
-    StatusOptions, SubmoduleUpdateOptions,
+    BranchType, Commit, Cred, FetchOptions, ObjectType, RemoteCallbacks, Repository, StatusOptions,
+    SubmoduleUpdateOptions,
     build::{CheckoutBuilder, RepoBuilder},
 };
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    Updated,
+    SkippedDirty,
+}
 
 #[derive(Debug, Clone)]
 pub struct UpdateStatus {
@@ -46,15 +52,66 @@ fn update_submodules(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-/// Attach to the remote's default branch (origin/HEAD), creating a local
-/// tracking branch if necessary, and hard-reset to the remote tip.
+/// Safely check out `commit` into the working tree without overwriting uncommitted changes.
+fn checkout_commit_safe(repo: &Repository, commit: &Commit) -> Result<()> {
+    let mut co = CheckoutBuilder::new();
+    co.safe();
+    repo.checkout_tree(commit.as_object(), Some(&mut co))?;
+    Ok(())
+}
+
+/// Update (or create) local branch `branch_name` to point at `target_commit`,
+/// optionally ensuring its upstream is set, safely update the worktree, and attach HEAD.
+fn sync_local_branch_to_commit(
+    repo: &Repository,
+    branch_name: &str,
+    target_commit: &Commit,
+    upstream: Option<&str>,
+) -> Result<()> {
+    checkout_commit_safe(repo, target_commit)?;
+
+    let ref_name = format!("refs/heads/{}", branch_name);
+    match repo.find_branch(branch_name, BranchType::Local) {
+        Ok(mut branch) => {
+            if branch.get().target() != Some(target_commit.id()) {
+                branch
+                    .get_mut()
+                    .set_target(target_commit.id(), "rat-zsh: sync branch to upstream")?;
+            }
+            if let Some(up) = upstream
+                && branch.upstream().is_err()
+            {
+                let _ = branch.set_upstream(Some(up));
+            }
+        }
+        Err(_) => {
+            let mut branch = repo.branch(branch_name, target_commit, false)?;
+            if let Some(up) = upstream {
+                branch.set_upstream(Some(up))?;
+            }
+        }
+    }
+
+    repo.set_head(&ref_name)?;
+    Ok(())
+}
+
+/// Attach to the remote's default branch (`origin/HEAD`), creating or updating
+/// a local tracking branch to the fetched remote tip.
+///
+/// If the working tree has uncommitted changes, this skips the update and
+/// returns [`SyncOutcome::SkippedDirty`] instead of discarding local work.
 ///
 /// Fallbacks are tried in order if `origin/HEAD` is missing:
 /// `refs/remotes/origin/main` → `refs/remotes/origin/master`.
 ///
 /// # Errors
 /// Returns an error if no suitable default branch can be found or checkout fails.
-fn attach_default_branch(repo: &Repository) -> Result<()> {
+fn attach_default_branch(repo: &Repository) -> Result<SyncOutcome> {
+    if is_dirty(repo) {
+        return Ok(SyncOutcome::SkippedDirty);
+    }
+
     let target_remote_ref = if let Ok(origin_head) = repo.find_reference("refs/remotes/origin/HEAD")
     {
         origin_head
@@ -76,33 +133,18 @@ fn attach_default_branch(repo: &Repository) -> Result<()> {
         .ok_or_else(|| anyhow!("unexpected remote ref: {}", target_remote_ref))?;
 
     let remote_tip = repo.find_reference(&target_remote_ref)?.peel_to_commit()?;
-
-    let local_ref = match repo.find_branch(branch_name, BranchType::Local) {
-        Ok(b) => b.into_reference(),
-        Err(_) => {
-            let mut b = repo.branch(branch_name, &remote_tip, true)?;
-            b.set_upstream(Some(&format!("origin/{}", branch_name)))?;
-            b.into_reference()
-        }
-    };
-
-    repo.set_head(
-        local_ref
-            .name()
-            .ok_or_else(|| anyhow!("invalid reference name"))?,
-    )?;
-    repo.reset(remote_tip.as_object(), ResetType::Hard, None)?;
-    repo.checkout_head(Some(CheckoutBuilder::new().force()))?;
-    Ok(())
+    let upstream = format!("origin/{}", branch_name);
+    sync_local_branch_to_commit(repo, branch_name, &remote_tip, Some(&upstream))?;
+    Ok(SyncOutcome::Updated)
 }
 
 /// Ensure that a repository exists at the given path.
 ///
 /// - If the repository already exists:
-///   - Performs `git fetch origin`
-///   - If `rev` is Some: checkout that revision (branch→attach / tag・SHA→detached)
-///   - If `rev` is None: **attach to the remote's default branch** (origin/HEAD)
-///   - Updates submodules
+///   - If the working tree has uncommitted changes, returns [`SyncOutcome::SkippedDirty`]
+///     without modifying the repository.
+///   - Otherwise performs `git fetch origin`, checks out `rev` (or the remote default branch),
+///     and updates submodules.
 ///
 /// - If the repository does not exist:
 ///   - Clones it from the given URL
@@ -112,17 +154,22 @@ fn attach_default_branch(repo: &Repository) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error if cloning, fetching, or checkout fails.
-pub fn ensure_repo(url: &str, dest: &Path, rev: Option<&str>) -> Result<()> {
+pub fn ensure_repo(url: &str, dest: &Path, rev: Option<&str>) -> Result<SyncOutcome> {
     if dest.join(".git").exists() {
         let repo = Repository::open(dest)?;
-        fetch_origin(&repo)?;
-        if let Some(r) = rev {
-            checkout_rev(&repo, r)?;
-        } else {
-            attach_default_branch(&repo)?;
+        if is_dirty(&repo) {
+            return Ok(SyncOutcome::SkippedDirty);
         }
-        update_submodules(&repo)?;
-        Ok(())
+        fetch_origin(&repo)?;
+        let outcome = if let Some(r) = rev {
+            checkout_rev(&repo, r)?
+        } else {
+            attach_default_branch(&repo)?
+        };
+        if outcome == SyncOutcome::Updated {
+            update_submodules(&repo)?;
+        }
+        Ok(outcome)
     } else {
         let mut builder = RepoBuilder::new();
         builder.fetch_options(fetch_opts_with_creds());
@@ -131,14 +178,16 @@ pub fn ensure_repo(url: &str, dest: &Path, rev: Option<&str>) -> Result<()> {
             .clone(url, dest)
             .with_context(|| format!("git clone {}", url))?;
 
-        if let Some(r) = rev {
-            checkout_rev(&repo, r)?;
+        let outcome = if let Some(r) = rev {
+            checkout_rev(&repo, r)?
         } else {
             fetch_origin(&repo)?;
-            attach_default_branch(&repo)?;
+            attach_default_branch(&repo)?
+        };
+        if outcome == SyncOutcome::Updated {
+            update_submodules(&repo)?;
         }
-        update_submodules(&repo)?;
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -165,28 +214,14 @@ pub fn fetch_origin(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-/// Attach HEAD to the given branch reference and update the working tree.
-///
-/// Moves HEAD to the provided branch ref (attached state) and checks out
-/// the branch tip into the worktree.
-///
-/// # Errors
-/// Returns an error if the reference has no valid name, or if updating
-/// HEAD or checking out the branch fails.
-fn checkout_attach_to_reference(repo: &Repository, reference: &Reference) -> Result<()> {
-    let name = reference
-        .name()
-        .ok_or_else(|| anyhow!("invalid reference name"))?;
-    repo.set_head(name)?;
-    repo.checkout_head(Some(CheckoutBuilder::new().force()))?;
-    Ok(())
-}
-
 /// Checkout a specific revision (branch, tag, or commit).
 ///
+/// If the working tree has uncommitted changes, returns [`SyncOutcome::SkippedDirty`]
+/// without modifying the working tree or HEAD.
+///
 /// Resolution order:
-/// 1. Local branch (`refs/heads/<rev>`) → attach HEAD to the branch
-/// 2. Remote branch (`refs/remotes/origin/<rev>`) → create/attach a local tracking branch
+/// 1. Remote branch (`refs/remotes/origin/<rev>`) → create/update local tracking branch and attach HEAD
+/// 2. Local-only branch (`refs/heads/<rev>`) → safely check out and attach HEAD
 /// 3. Tag (`refs/tags/<rev>`) → peel to the commit and detach HEAD
 /// 4. Commit SHA or revspec → peel to the commit and detach HEAD
 ///
@@ -195,27 +230,22 @@ fn checkout_attach_to_reference(repo: &Repository, reference: &Reference) -> Res
 ///
 /// # Errors
 /// Returns an error if the revision cannot be resolved or if checkout fails.
-pub fn checkout_rev(repo: &Repository, rev: &str) -> Result<()> {
-    if let Ok(reference) = repo.find_reference(&format!("refs/heads/{}", rev)) {
-        checkout_attach_to_reference(repo, &reference)?;
-        return Ok(());
+pub fn checkout_rev(repo: &Repository, rev: &str) -> Result<SyncOutcome> {
+    if is_dirty(repo) {
+        return Ok(SyncOutcome::SkippedDirty);
     }
 
     if let Ok(remote_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", rev)) {
         let target_commit = remote_ref.peel_to_commit()?;
+        let upstream = format!("origin/{}", rev);
+        sync_local_branch_to_commit(repo, rev, &target_commit, Some(&upstream))?;
+        return Ok(SyncOutcome::Updated);
+    }
 
-        let reference = match repo.find_branch(rev, BranchType::Local) {
-            Ok(b) => b.into_reference(),
-            Err(_) => {
-                let mut b = repo.branch(rev, &target_commit, true)?;
-                b.set_upstream(Some(&format!("origin/{}", rev)))?;
-                b.into_reference()
-            }
-        };
-
-        repo.reset(target_commit.as_object(), ResetType::Hard, None)?;
-        checkout_attach_to_reference(repo, &reference)?;
-        return Ok(());
+    if let Ok(reference) = repo.find_reference(&format!("refs/heads/{}", rev)) {
+        let target_commit = reference.peel_to_commit()?;
+        sync_local_branch_to_commit(repo, rev, &target_commit, None)?;
+        return Ok(SyncOutcome::Updated);
     }
 
     if let Ok(tag_obj) = repo.revparse_single(&format!("refs/tags/{}", rev)) {
@@ -223,9 +253,9 @@ pub fn checkout_rev(repo: &Repository, rev: &str) -> Result<()> {
             .peel(ObjectType::Commit)?
             .into_commit()
             .map_err(|_| anyhow!("tag didn't peel to a commit"))?;
-        repo.checkout_tree(commit.as_object(), None)?;
+        checkout_commit_safe(repo, &commit)?;
         repo.set_head_detached(commit.id())?;
-        return Ok(());
+        return Ok(SyncOutcome::Updated);
     }
 
     let obj = repo
@@ -235,9 +265,9 @@ pub fn checkout_rev(repo: &Repository, rev: &str) -> Result<()> {
         .peel(ObjectType::Commit)?
         .into_commit()
         .map_err(|_| anyhow!("rev didn't peel to a commit"))?;
-    repo.checkout_tree(commit.as_object(), None)?;
+    checkout_commit_safe(repo, &commit)?;
     repo.set_head_detached(commit.id())?;
-    Ok(())
+    Ok(SyncOutcome::Updated)
 }
 
 pub fn is_dirty(repo: &Repository) -> bool {
@@ -324,5 +354,196 @@ pub fn attached_update_status(repo_root: &Path, branch: &str) -> UpdateStatus {
         dirty,
         ahead,
         behind,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{IndexAddOption, Signature};
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn test_sig() -> Signature<'static> {
+        Signature::now("Test User", "test@example.com").unwrap()
+    }
+
+    fn commit_all(repo: &Repository, ref_name: &str, message: &str) -> git2::Oid {
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = test_sig();
+
+        let parent = repo
+            .find_reference(ref_name)
+            .ok()
+            .and_then(|r| r.peel_to_commit().ok());
+        let parents: Vec<&Commit> = parent.iter().collect();
+        repo.commit(Some(ref_name), &sig, &sig, message, &tree, &parents)
+            .unwrap()
+    }
+
+    fn setup_remote_with_branches() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempdir().unwrap();
+        let remote_dir = tmp.path().join("remote.git");
+        let work_dir = tmp.path().join("seed");
+
+        let bare = Repository::init_bare(&remote_dir).unwrap();
+        bare.set_head("refs/heads/main").unwrap();
+
+        let seed = Repository::init(&work_dir).unwrap();
+        seed.set_head("refs/heads/main").unwrap();
+        seed.remote("origin", remote_dir.to_str().unwrap()).unwrap();
+
+        fs::write(work_dir.join("plugin.zsh"), "echo main-v1\n").unwrap();
+        fs::write(work_dir.join("obsolete.zsh"), "echo old\n").unwrap();
+        let main_c1 = commit_all(&seed, "refs/heads/main", "main v1");
+
+        // Create a lightweight tag v1.0.0 on main_c1
+        let c1_obj = seed.find_object(main_c1, None).unwrap();
+        seed.tag_lightweight("v1.0.0", &c1_obj, false).unwrap();
+
+        // Create develop branch with initial commit
+        let main_commit = seed.find_commit(main_c1).unwrap();
+        seed.branch("develop", &main_commit, false).unwrap();
+        seed.set_head("refs/heads/develop").unwrap();
+        fs::write(work_dir.join("plugin.zsh"), "echo dev-v1\n").unwrap();
+        commit_all(&seed, "refs/heads/develop", "dev v1");
+
+        // Push branches and tag to bare remote
+        let mut remote = seed.find_remote("origin").unwrap();
+        remote
+            .push(
+                &[
+                    "refs/heads/main:refs/heads/main",
+                    "refs/heads/develop:refs/heads/develop",
+                    "refs/tags/v1.0.0:refs/tags/v1.0.0",
+                ],
+                None,
+            )
+            .unwrap();
+
+        (tmp, remote_dir, work_dir)
+    }
+
+    #[test]
+    fn ensure_repo_updates_existing_branch_tracking_rev() {
+        let (_tmp, remote_dir, seed_dir) = setup_remote_with_branches();
+        let local_dir = _tmp.path().join("local");
+        let url = remote_dir.to_str().unwrap();
+
+        // Initial clone with branch rev = "develop"
+        let out1 = ensure_repo(url, &local_dir, Some("develop")).unwrap();
+        assert_eq!(out1, SyncOutcome::Updated);
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo dev-v1\n"
+        );
+        assert!(local_dir.join("obsolete.zsh").exists());
+
+        // Advance remote develop branch (modify, add, delete)
+        let seed = Repository::open(&seed_dir).unwrap();
+        seed.set_head("refs/heads/develop").unwrap();
+        fs::write(seed_dir.join("plugin.zsh"), "echo dev-v2\n").unwrap();
+        fs::write(seed_dir.join("new.zsh"), "echo added\n").unwrap();
+        fs::remove_file(seed_dir.join("obsolete.zsh")).unwrap();
+        let mut idx = seed.index().unwrap();
+        idx.remove_path(Path::new("obsolete.zsh")).unwrap();
+        idx.write().unwrap();
+        let dev_c2 = commit_all(&seed, "refs/heads/develop", "dev v2");
+        seed.find_remote("origin")
+            .unwrap()
+            .push(&["refs/heads/develop:refs/heads/develop"], None)
+            .unwrap();
+
+        // Second sync must fast-forward existing local branch `develop` to remote tip
+        let out2 = ensure_repo(url, &local_dir, Some("develop")).unwrap();
+        assert_eq!(out2, SyncOutcome::Updated);
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo dev-v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("new.zsh")).unwrap(),
+            "echo added\n"
+        );
+        assert!(!local_dir.join("obsolete.zsh").exists());
+
+        let local_repo = Repository::open(&local_dir).unwrap();
+        assert_eq!(local_repo.head().unwrap().target(), Some(dev_c2));
+        assert!(!is_dirty(&local_repo));
+    }
+
+    #[test]
+    fn ensure_repo_skips_dirty_repo_without_discarding_changes() {
+        let (_tmp, remote_dir, seed_dir) = setup_remote_with_branches();
+        let local_dir = _tmp.path().join("local");
+        let url = remote_dir.to_str().unwrap();
+
+        assert_eq!(
+            ensure_repo(url, &local_dir, None).unwrap(),
+            SyncOutcome::Updated
+        );
+
+        // Push a new commit on remote main
+        let seed = Repository::open(&seed_dir).unwrap();
+        seed.set_head("refs/heads/main").unwrap();
+        let mut co = CheckoutBuilder::new();
+        co.force();
+        seed.checkout_head(Some(&mut co)).unwrap();
+        fs::write(seed_dir.join("plugin.zsh"), "echo main-v2\n").unwrap();
+        commit_all(&seed, "refs/heads/main", "main v2");
+        seed.find_remote("origin")
+            .unwrap()
+            .push(&["refs/heads/main:refs/heads/main"], None)
+            .unwrap();
+
+        // Make local uncommitted edits
+        fs::write(local_dir.join("plugin.zsh"), "echo local-wip\n").unwrap();
+
+        assert_eq!(
+            ensure_repo(url, &local_dir, None).unwrap(),
+            SyncOutcome::SkippedDirty
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo local-wip\n"
+        );
+
+        let local_repo = Repository::open(&local_dir).unwrap();
+        assert_eq!(
+            attach_default_branch(&local_repo).unwrap(),
+            SyncOutcome::SkippedDirty
+        );
+        assert_eq!(
+            checkout_rev(&local_repo, "develop").unwrap(),
+            SyncOutcome::SkippedDirty
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo local-wip\n"
+        );
+    }
+
+    #[test]
+    fn ensure_repo_checks_out_tag_detached() {
+        let (_tmp, remote_dir, _) = setup_remote_with_branches();
+        let local_dir = _tmp.path().join("local");
+        let url = remote_dir.to_str().unwrap();
+
+        assert_eq!(
+            ensure_repo(url, &local_dir, Some("v1.0.0")).unwrap(),
+            SyncOutcome::Updated
+        );
+        let local_repo = Repository::open(&local_dir).unwrap();
+        assert!(local_repo.head_detached().unwrap());
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.zsh")).unwrap(),
+            "echo main-v1\n"
+        );
     }
 }
