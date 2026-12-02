@@ -141,7 +141,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install cross --git https://github.com/cross-rs/cross
+          RUSTFLAGS="--cap-lints=warn" cargo install cross --git https://github.com/cross-rs/cross
           rustup target add ${{ matrix.target }} || true
 
       - name: Build (cross)
