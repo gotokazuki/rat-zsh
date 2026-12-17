@@ -161,7 +161,7 @@ jobs:
           (cd "$DIST" && tar czf "${BASENAME}.tar.gz" "${BASENAME}")
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: asset-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*.tar.gz
@@ -180,7 +180,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
