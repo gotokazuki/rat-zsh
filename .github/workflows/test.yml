@@ -30,7 +30,7 @@ jobs:
         rust: [stable, nightly]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
       - name: Set up Rust (${{ matrix.rust }})
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
