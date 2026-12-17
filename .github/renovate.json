@@ -1,0 +1,32 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "schedule:weekly",
+    ":maintainLockFilesWeekly"
+  ],
+  "timezone": "Asia/Tokyo",
+  "packageRules": [
+    {
+      "description": "Separate patch updates from potentially breaking 0.x minor updates in Cargo",
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Group non-breaking Cargo minor and patch updates",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchIsBreaking": false,
+      "groupName": "cargo non-breaking dependencies",
+      "groupSlug": "cargo-minor-patch"
+    },
+    {
+      "description": "Group non-major GitHub Actions updates",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "github-actions non-major dependencies",
+      "groupSlug": "github-actions-minor-patch"
+    }
+  ]
+}
